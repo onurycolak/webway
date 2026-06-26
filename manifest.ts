@@ -28,7 +28,7 @@ export const isIgnoredSource = (p: string): boolean => {
 }
 
 // Enumerates the TS project's resolved files (honors tsconfig include/exclude, allowJs, resolveJsonModule),
-// minus declarations / node_modules / .next / the tool dir. Used ONLY to detect ADDED files. Note this is a
+// minus declarations / node_modules / .next / .git (see isIgnoredSource). Used ONLY to detect ADDED files. Note this is a
 // near- but not exact match for the graph's node set: build.ts keys the manifest off the actual graph nodes
 // (program.getSourceFiles().filter(isOurs)), which also includes imported-but-unglobbed files (e.g. .json
 // fixtures pulled in by an import). So `added` here is a best-effort scan; a brand-new such file is caught

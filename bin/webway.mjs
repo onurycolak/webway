@@ -56,8 +56,9 @@ const runner = existsSync(localTsx) ? localTsx : 'npx'
 const runnerPrefix = existsSync(localTsx) ? [] : ['tsx']
 
 const SCRIPTS = { build: 'build.ts', watch: 'watch.ts', 'install-hooks': 'install-hooks.ts', test: 'test/run.ts' }
-const script = SCRIPTS[cmd] || 'query.ts'
-const scriptArgs = Object.prototype.hasOwnProperty.call(SCRIPTS, cmd) ? argv.slice(1) : argv
+const ownScript = Object.prototype.hasOwnProperty.call(SCRIPTS, cmd) // own-property guard: `webway toString` etc. must not resolve an inherited prototype member
+const script = ownScript ? SCRIPTS[cmd] : 'query.ts'
+const scriptArgs = ownScript ? argv.slice(1) : argv
 
 const r = spawnSync(runner, [...runnerPrefix, path.join(TOOL, script), ...scriptArgs], { stdio: 'inherit' })
 process.exit(r.status ?? 1)

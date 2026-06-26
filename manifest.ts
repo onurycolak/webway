@@ -18,10 +18,13 @@ const relOf = (root: string, abs: string): string => path.relative(root, abs).sp
 // drift out of lockstep — a divergence would let the manifest track files the graph doesn't, or make the
 // watcher thrash on a dir the graph ignores. Operates on an abs OR rel path string. `.git` is excluded too:
 // a no-op for the graph (the TS program never contains .git files) and essential for a tree-watcher.
+// NOTE: only universal build artifacts are excluded here, NOT the tool's own dir name — webway analyses the
+// target's TS program, so its own files are naturally outside ROOT (sibling) or under node_modules (installed);
+// a hardcoded `/webway/` would wrongly drop a target's own `webway/` directory and break self-analysis.
 export const SOURCE_EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts', '.json']
 export const isIgnoredSource = (p: string): boolean => {
   const s = p.split(path.sep).join('/')
-  return s.endsWith('.d.ts') || s.includes('/node_modules/') || s.includes('/.next/') || s.includes('/.git/') || s.includes('/webway/')
+  return s.endsWith('.d.ts') || s.includes('/node_modules/') || s.includes('/.next/') || s.includes('/.git/')
 }
 
 // Enumerates the TS project's resolved files (honors tsconfig include/exclude, allowJs, resolveJsonModule),

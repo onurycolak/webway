@@ -9,6 +9,7 @@ import * as path from 'node:path'
 import * as os from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { checkFreshness } from '../freshness'
+import { isIgnoredSource } from '../manifest'
 import * as core from '../graph-core.mjs'
 
 const TOOL_DIR = path.resolve(__dirname, '..')
@@ -138,6 +139,18 @@ check('a continuity-key mismatch forces a REBUILD (fail closed)', () => {
   const tampered = { ...graph, meta: { ...graph.meta, continuityKey: 'definitely-not-the-key' } }
   const r = checkFreshness(tampered, FIXTURE, TOOL_DIR)
   ok(!r.continuityOk, 'continuity broken'); ok(r.mustRebuild, 'must rebuild')
+})
+
+process.stdout.write('\nsource boundary:\n')
+// isIgnoredSource matches dir segments anchored on '/', and is always called with an absolute path (build.ts
+// + listSources) or a '/'-prefixed one (the watcher) — so the test uses absolute-style paths.
+check('isIgnoredSource: build artifacts ignored, but a target’s own webway/ dir is analysed', () => {
+  ok(!isIgnoredSource('/proj/src/webway/util.ts'), 'a target’s own webway/ dir must NOT be self-excluded (the delta)')
+  ok(isIgnoredSource('/proj/node_modules/x/i.ts'), 'node_modules ignored')
+  ok(isIgnoredSource('/proj/.next/types/x.ts'), '.next ignored')
+  ok(isIgnoredSource('/proj/.git/hooks/x.ts'), '.git ignored')
+  ok(isIgnoredSource('/proj/src/foo.d.ts'), 'declaration files ignored')
+  ok(!isIgnoredSource('/proj/src/app.ts'), 'normal source kept')
 })
 
 fs.rmSync(WORK, { recursive: true, force: true })

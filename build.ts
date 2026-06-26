@@ -297,12 +297,23 @@ for (const sf of sources) {
   ts.forEachChild(sf, (n) => walkCalls(n, null))
 }
 
+// The optional hand-kept layers must never abort the build on a typo: a malformed file is reported by name
+// and skipped (the graph doesn't depend on annotations/wires), rather than throwing a fileless SyntaxError.
+const loadOptionalJson = (p: string, label: string): unknown => {
+  if (!fs.existsSync(p)) return null
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'))
+  } catch (e) {
+    process.stderr.write('skipping malformed ' + label + ' (' + p + '): ' + (e instanceof Error ? e.message : String(e)) + '\n')
+    return null
+  }
+}
+
 const annPath = path.join(TOOL_DIR, 'webway.annotations.json')
 let orphanAnnotations: string[] = []
+const ann = loadOptionalJson(annPath, 'webway.annotations.json') as Record<string, Record<string, unknown>> | null
 
-if (fs.existsSync(annPath)) {
-  const ann = JSON.parse(fs.readFileSync(annPath, 'utf8')) as Record<string, Record<string, unknown>>
-
+if (ann) {
   for (const [id, data] of Object.entries(ann)) {
     const target = nodes.get(id)
     if (target) target.annotations = data
@@ -313,10 +324,9 @@ if (fs.existsSync(annPath)) {
 const wiresPath = path.join(TOOL_DIR, 'webway.wires.json')
 let wireCount = 0
 const wiresSkipped: string[] = []
+const wires = loadOptionalJson(wiresPath, 'webway.wires.json') as Array<{ from: string; to: string; note?: string }> | null
 
-if (fs.existsSync(wiresPath)) {
-  const wires = JSON.parse(fs.readFileSync(wiresPath, 'utf8')) as Array<{ from: string; to: string; note?: string }>
-
+if (wires) {
   for (const w of wires) {
     if (nodes.has(w.from) && nodes.has(w.to)) {
       addEdge(w.from, w.to, 'wires', 'inferred')

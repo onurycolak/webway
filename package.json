@@ -1,0 +1,55 @@
+{
+  "name": "webway",
+  "version": "0.1.0",
+  "description": "Honest blast-radius for a TypeScript codebase: if I change X, what else breaks — and is it tested? Token-cheap ranked answers for AI agents, plus a self-contained offline treemap for humans.",
+  "bin": {
+    "webway": "bin/webway.mjs"
+  },
+  "files": [
+    "*.ts",
+    "graph-core.mjs",
+    "viewer-template.html",
+    "vendor",
+    "bin",
+    "test",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsx build.ts",
+    "watch": "tsx watch.ts",
+    "test": "tsx test/run.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "tsx": "^4.0.0"
+  },
+  "peerDependencies": {
+    "typescript": ">=5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": false
+    }
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0",
+    "@types/node": "^20.0.0"
+  },
+  "keywords": [
+    "dependency-graph",
+    "blast-radius",
+    "impact-analysis",
+    "code-graph",
+    "treemap",
+    "typescript",
+    "ast",
+    "ai",
+    "agent",
+    "tested"
+  ],
+  "license": "MIT"
+}

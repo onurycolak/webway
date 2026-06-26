@@ -1,0 +1,5 @@
+{
+  "lib/infra/prisma.ts": { "risk": "high", "note": "DB hub; 600+ transitive dependents. Any signature change ripples widely." },
+  "lib/ai/reranker.ts#rerankDocuments": { "note": "Cohere reranker; fails open to raw similarity on error." },
+  "lib/infra/secret-store.ts": { "risk": "high", "note": "Credential store. Touch only with secret-rotation awareness." }
+}

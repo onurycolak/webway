@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>webway</title>
+    <script>/*__CYTOSCAPE__*/</script>
+    <style>
+      :root {
+        --bg: #0b0e14; --panel: #11151f; --panel-2: #161b27; --line: #232a3a;
+        --text: #d6deeb; --muted: #7d8aa3; --accent: #5ccfe6;
+        --impact: #ff6b6b; --depends: #6ad28a; --warn: #ffcb6b;
+        /* tested/untested = CVD-safe teal vs amber (blue-orange axis), not red/green.
+           Fills are luminance-matched so the 74%-tested map reads as a calm teal field; amber pops via its
+           brighter stroke + corner glyph (attention), NOT via a louder fill (which over-stated risk). */
+        --tested: #49b3c2; --tested-bg: #173a45; --untested: #f0a23a; --untested-bg: #3a2710;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+        font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+      #app { display: grid; grid-template-columns: 1fr 340px; grid-template-rows: 52px 30px 1fr;
+        grid-template-areas: "head detail" "crumb detail" "main detail"; height: 100vh; }
+      header { grid-area: head; display: flex; align-items: center; gap: 12px; padding: 0 16px;
+        background: var(--panel); border-bottom: 1px solid var(--line); }
+      header h1 { font-size: 14px; margin: 0; font-weight: 600; white-space: nowrap; }
+      header h1 span { color: var(--accent); }
+      .grow { flex: 1; }
+      #crumb { grid-area: crumb; display: flex; align-items: center; gap: 6px; padding: 0 16px;
+        background: var(--panel); border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); overflow: hidden; white-space: nowrap; }
+      #crumb a { color: var(--accent); cursor: pointer; text-decoration: none; }
+      #crumb a:hover { text-decoration: underline; }
+      #crumb .sep { color: var(--line); }
+      input[type="search"] { background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+        border-radius: 7px; padding: 6px 9px; font-size: 12px; outline: none; width: 260px; }
+      input[type="search"]:focus { border-color: var(--accent); }
+      button { background: var(--panel-2); border: 1px solid var(--line); color: var(--text);
+        border-radius: 7px; padding: 6px 10px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+      button:hover { border-color: var(--accent); color: #fff; }
+      button.primary { background: var(--accent); color: #04222b; border-color: var(--accent); font-weight: 600; }
+      #main { grid-area: main; position: relative; min-width: 0; min-height: 0; }
+      #tm { position: absolute; inset: 0; display: block; }
+      #cy { position: absolute; inset: 0; display: none; background: radial-gradient(circle at 50% 30%, #121826 0, var(--bg) 70%); }
+      #tip { position: absolute; pointer-events: none; background: rgba(8,11,17,.95); border: 1px solid var(--line);
+        border-radius: 6px; padding: 5px 8px; font-size: 11px; color: var(--text); display: none; z-index: 20; max-width: 320px; }
+      #detail { grid-area: detail; background: var(--panel); border-left: 1px solid var(--line); overflow-y: auto; padding: 14px; }
+      #detail .help { color: var(--muted); line-height: 1.7; }
+      #detail code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; color: var(--accent); }
+      .legend { display: flex; align-items: center; gap: 7px; padding: 3px 0; font-size: 12px; }
+      .sw { width: 12px; height: 12px; border-radius: 3px; flex: none; border: 1px solid rgba(255,255,255,.15); }
+      .d-kind { display: inline-block; font-size: 10px; text-transform: uppercase; letter-spacing: .5px;
+        padding: 2px 7px; border-radius: 20px; background: var(--panel-2); color: var(--accent); }
+      .d-name { font-size: 15px; font-weight: 600; margin: 8px 0 2px; word-break: break-word; }
+      .d-file { color: var(--muted); font-size: 11px; word-break: break-all; margin-bottom: 12px; }
+      .d-metric { display: flex; justify-content: space-between; padding: 7px 0; border-top: 1px solid var(--line); }
+      .d-metric b { font-size: 15px; } .d-metric .impact { color: var(--impact); } .d-metric .depends { color: var(--depends); }
+      .pill { display: inline-block; font-size: 10px; padding: 2px 7px; border-radius: 20px; font-weight: 600; }
+      .pill.symbol, .pill.fileok { background: var(--tested-bg); color: var(--tested); }
+      .pill.none { background: var(--untested-bg); color: var(--untested); }
+      .d-list h3 { font-size: 11px; color: var(--muted); margin: 14px 0 5px; text-transform: uppercase; letter-spacing: .5px; }
+      .d-list a { display: flex; gap: 8px; color: var(--text); text-decoration: none; padding: 3px 7px; border-radius: 5px; font-size: 12px; cursor: pointer; }
+      .d-list a:hover { background: var(--panel-2); }
+      .d-list a .imp { color: var(--muted); width: 28px; text-align: right; flex: none; }
+      .d-list a .nm { word-break: break-all; }
+      .d-list a .k { color: var(--muted); font-size: 10px; flex: none; }
+      .d-list .more { color: var(--muted); font-size: 11px; padding: 3px 7px; }
+      .tag-inferred { color: var(--warn); }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <header>
+        <h1 id="brand"><span>webway</span></h1>
+        <button id="mapbtn" class="primary">Map</button>
+        <input type="search" id="search" placeholder="Search a file or function, Enter to focus..." />
+        <div class="grow"></div>
+        <div class="legend"><span class="sw" style="background:var(--tested-bg);border-color:var(--tested)"></span> tested</div>
+        <div class="legend"><span class="sw" style="background:var(--untested-bg);border-color:var(--untested)"></span> untested <span style="color:var(--untested);font-weight:700">◤</span></div>
+        <span class="legend" style="color:var(--muted)">size = blast-rank</span>
+      </header>
+      <div id="crumb"></div>
+      <div id="main">
+        <canvas id="tm"></canvas>
+        <div id="cy"></div>
+        <div id="tip"></div>
+      </div>
+      <div id="detail"></div>
+    </div>
+
+    <script id="graph-data" type="application/json">/*__GRAPH_DATA__*/</script>
+    <script>/*__GRAPH_CORE__*/</script>
+    <script>
+      const GRAPH = JSON.parse(document.getElementById('graph-data').textContent);
+      const ix = indexGraph(GRAPH);
+
+      // HTML-escape any GRAPH-derived string before it touches innerHTML / an attribute. File and directory
+      // names are attacker-controlled when you point webway at an untrusted repo (POSIX allows almost any
+      // byte in a name), so node names/paths/ids must never be trusted as markup. No regex (project rule):
+      // escape & first so the entity ampersands aren't re-escaped.
+      const esc = (s) => String(s).split('&').join('&amp;').split('<').join('&lt;').split('>').join('&gt;').split('"').join('&quot;').split("'").join('&#39;');
+
+      // The analysed project's name comes from meta.root, not a hardcoded one.
+      const REPO = ((GRAPH.meta && GRAPH.meta.root) || '').split('/').filter(Boolean).pop() || 'project';
+      document.title = 'webway · ' + REPO;
+      document.getElementById('brand').innerHTML = '<span>webway</span> · ' + esc(REPO);
+
+      const PALETTE = ['#5ccfe6','#ffae57','#b19bff','#6ad28a','#ff8b94','#7fd1ff','#f7c66b','#c792ea',
+        '#9ccc65','#ff8a65','#4dd0e1','#dce775','#ba68c8','#4db6ac','#f06292','#90a4ae'];
+      const topSeg = (p) => p.split('/')[0];
+      const SEGS = [...new Set(GRAPH.nodes.filter((n) => n.kind === 'file').map((n) => topSeg(n.file)))].sort();
+      const segColor = (p) => PALETTE[Math.max(0, SEGS.indexOf(topSeg(p))) % PALETTE.length];
+
+      // ---------- tree ----------
+      const buildTree = () => {
+        const root = { name: REPO, path: '', children: new Map(), isLeaf: false, value: 0 };
+        for (const n of GRAPH.nodes) {
+          if (n.kind !== 'file') continue;
+          const parts = n.file.split('/');
+          let cur = root;
+          for (let i = 0; i < parts.length - 1; i++) {
+            const seg = parts[i];
+            if (!cur.children.has(seg)) cur.children.set(seg, { name: seg, path: (cur.path ? cur.path + '/' : '') + seg, children: new Map(), isLeaf: false, value: 0 });
+            cur = cur.children.get(seg);
+          }
+          const fname = parts[parts.length - 1];
+          const rank = importance(ix, n.id);
+          // AREA is sqrt-compressed so the long tail (238 files with fan-in <= 2) stays legible next to hubs
+          // (fan-in up to ~90); `rank` keeps the EXACT blast-rank for the tooltip so the honest number is intact.
+          cur.children.set(fname, { name: fname, path: n.file, children: new Map(), isLeaf: true, fileId: n.id, rank, value: 1 + Math.sqrt(rank), tested: n.testedHow });
+        }
+        const calc = (node) => { if (node.isLeaf) return node.value; let s = 0; for (const c of node.children.values()) s += calc(c); node.value = Math.max(s, 1); return node.value; };
+        calc(root);
+        return root;
+      };
+      const TREE = buildTree();
+      const kids = (node) => [...node.children.values()].sort((a, b) => b.value - a.value);
+      const leafCount = (node) => { if (node.isLeaf) return 1; let s = 0; for (const c of node.children.values()) s += leafCount(c); return s; };
+
+      // ---------- squarified treemap ----------
+      const squarify = (items, X, Y, W, H) => {
+        const out = [];
+        const total = items.reduce((s, i) => s + i.value, 0);
+        if (total <= 0 || W <= 1 || H <= 1) return out;
+        const scale = (W * H) / total;
+        const areas = items.map((i) => ({ node: i, a: Math.max(i.value * scale, 0.0001) }));
+        let x = X, y = Y, w = W, h = H, idx = 0;
+        const wr = (row, len) => { const s = row.reduce((p, c) => p + c.a, 0); const mx = Math.max(...row.map((c) => c.a)); const mn = Math.min(...row.map((c) => c.a)); return Math.max((len * len * mx) / (s * s), (s * s) / (len * len * mn)); };
+        while (idx < areas.length) {
+          const len = Math.min(w, h);
+          const row = [areas[idx]]; idx++;
+          while (idx < areas.length) {
+            if (wr(row.concat([areas[idx]]), len) <= wr(row, len)) { row.push(areas[idx]); idx++; } else break;
+          }
+          const s = row.reduce((p, c) => p + c.a, 0);
+          const side = s / len;
+          if (w >= h) { let oy = y; for (const c of row) { const ch = c.a / side; out.push({ node: c.node, x, y: oy, w: side, h: ch }); oy += ch; } x += side; w -= side; }
+          else { let ox = x; for (const c of row) { const cw = c.a / side; out.push({ node: c.node, x: ox, y, w: cw, h: side }); ox += cw; } y += side; h -= side; }
+        }
+        return out;
+      };
+
+      // ---------- canvas treemap ----------
+      const canvas = document.getElementById('tm');
+      const ctx = canvas.getContext('2d');
+      const tip = document.getElementById('tip');
+      let tmRoot = TREE;
+      let hitRects = [];
+      let hover = null;
+
+      const fitCanvas = () => {
+        const r = canvas.parentElement.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = r.width * dpr; canvas.height = r.height * dpr;
+        canvas.style.width = r.width + 'px'; canvas.style.height = r.height + 'px';
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return r;
+      };
+      const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+      const C = { tested: css('--tested'), testedBg: css('--tested-bg'), untested: css('--untested'), untestedBg: css('--untested-bg') };
+      const leafFill = (t) => (t === 'none' ? C.untestedBg : C.testedBg);
+      const leafStroke = (t) => (t === 'none' ? C.untested : C.tested);
+      const label = (text, x, y, w, color, size, bold) => {
+        if (w < 26) return;
+        ctx.fillStyle = color; ctx.font = (bold ? '600 ' : '') + (size || 11) + 'px ui-sans-serif, system-ui';
+        let t = text; const max = w - 8;
+        if (ctx.measureText(t).width > max) { while (t.length > 1 && ctx.measureText(t + '…').width > max) t = t.slice(0, -1); t += '…'; }
+        ctx.fillText(t, x + 4, y);
+      };
+
+      const drawTreemap = () => {
+        const r = fitCanvas();
+        if (r.width < 2 || r.height < 2) { requestAnimationFrame(drawTreemap); return; }
+        ctx.clearRect(0, 0, r.width, r.height);
+        hitRects = [];
+        const pad = 4;
+        const top = squarify(kids(tmRoot), pad, pad, r.width - pad * 2, r.height - pad * 2);
+        for (const t of top) drawNode(t, 0);
+        if (hover) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(hover.x + 1, hover.y + 1, hover.w - 2, hover.h - 2); }
+      };
+      // ONE recursive draw: a folder keeps subdividing into its children until boxes get too small to be
+      // useful, then stops (clicking it zooms in). Parent header hitRect is pushed BEFORE children so the
+      // deeper, later-pushed child wins hit-testing (hitAt scans back-to-front).
+      const drawNode = (t, depth) => {
+        const n = t.node;
+        if (n.isLeaf) { drawLeaf(t); return; }
+        const col = segColor(n.path);
+        ctx.fillStyle = 'rgba(255,255,255,' + (0.018 + depth * 0.012) + ')'; ctx.fillRect(t.x, t.y, t.w, t.h);
+        ctx.strokeStyle = col; ctx.globalAlpha = depth === 0 ? 0.5 : 0.4; ctx.lineWidth = 1;
+        ctx.strokeRect(t.x + 0.5, t.y + 0.5, t.w - 1, t.h - 1); ctx.globalAlpha = 1;
+        const hh = depth === 0 ? 16 : 13;
+        label(n.name + ' (' + leafCount(n) + ')', t.x, t.y + (depth === 0 ? 12 : 10.5), t.w, col, depth === 0 ? 11 : 10, true);
+        if (t.w > 28 && t.h > hh + 10) {
+          hitRects.push({ x: t.x, y: t.y, w: t.w, h: hh, node: n, action: 'zoom' });
+          const sub = squarify(kids(n), t.x + 2, t.y + hh, t.w - 4, t.h - hh - 2);
+          for (const s of sub) drawNode(s, depth + 1);
+        } else {
+          hitRects.push({ x: t.x, y: t.y, w: t.w, h: t.h, node: n, action: 'zoom' });
+        }
+      };
+      const drawLeaf = (t) => {
+        const n = t.node;
+        const untested = n.tested === 'none';
+        ctx.fillStyle = leafFill(n.tested); ctx.fillRect(t.x, t.y, t.w, t.h);
+        // raised-tile sheen: a subtle top highlight -> bottom shade. Pure beauty, ~free.
+        const g = ctx.createLinearGradient(t.x, t.y, t.x, t.y + t.h);
+        g.addColorStop(0, 'rgba(255,255,255,0.10)'); g.addColorStop(0.55, 'rgba(255,255,255,0)'); g.addColorStop(1, 'rgba(0,0,0,0.16)');
+        ctx.fillStyle = g; ctx.fillRect(t.x, t.y, t.w, t.h);
+        ctx.strokeStyle = leafStroke(n.tested); ctx.globalAlpha = untested ? 0.7 : 0.38; ctx.lineWidth = 1; ctx.strokeRect(t.x + 0.5, t.y + 0.5, t.w - 1, t.h - 1); ctx.globalAlpha = 1;
+        // redundant (non-hue) risk flag on untested: a corner wedge that survives grayscale / colour-blindness.
+        // Only on boxes big enough to carry it, so the field isn't peppered with orange dots.
+        if (untested && t.w > 22 && t.h > 14) {
+          const s = Math.min(8, t.w * 0.32);
+          ctx.fillStyle = C.untested;
+          ctx.beginPath(); ctx.moveTo(t.x + t.w, t.y); ctx.lineTo(t.x + t.w - s, t.y); ctx.lineTo(t.x + t.w, t.y + s); ctx.closePath(); ctx.fill();
+        }
+        if (t.w > 34 && t.h > 12) label(n.name, t.x, t.y + Math.min(t.h / 2 + 4, 13), t.w, '#eaf0f8', 10);
+        hitRects.push({ x: t.x, y: t.y, w: t.w, h: t.h, node: n, action: 'focus' });
+      };
+
+      const hitAt = (px, py) => { for (let i = hitRects.length - 1; i >= 0; i--) { const h = hitRects[i]; if (px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h) return h; } return null; };
+
+      const renderCrumb = () => {
+        const chain = []; let c = tmRoot; while (c) { chain.unshift(c); c = c.parent; }
+        const el = document.getElementById('crumb');
+        if (mode === 'focus') { el.innerHTML = '<a data-home="1">Map</a> <span class="sep">/</span> <span style="color:var(--text)">focus: ' + esc(focusId) + '</span>'; return; }
+        el.innerHTML = chain.map((n, i) => i === chain.length - 1
+          ? '<span style="color:var(--text)">' + esc(n.name || REPO) + '</span>'
+          : '<a data-i="' + i + '">' + esc(n.name || REPO) + '</a> <span class="sep">/</span>').join(' ');
+        el._chain = chain;
+      };
+
+      // link parents for breadcrumb
+      const linkParents = (node) => { for (const c of node.children.values()) { c.parent = node; linkParents(c); } };
+      linkParents(TREE);
+
+      // ---------- focus (ego) view ----------
+      let cy = null;
+      const buildCy = () => {
+        cy = cytoscape({
+          container: document.getElementById('cy'), wheelSensitivity: 0.25, minZoom: 0.1, maxZoom: 3,
+          style: [
+            { selector: 'node', style: { 'background-color': 'data(color)', label: 'data(label)', color: '#e6edf8',
+              'font-size': 11, 'text-valign': 'center', 'text-halign': 'center', 'text-max-width': 150, 'text-wrap': 'ellipsis',
+              'text-outline-width': 2, 'text-outline-color': '#0b0e14', width: 'mapData(imp, 0, 40, 16, 46)', height: 'mapData(imp, 0, 40, 16, 46)' } },
+            { selector: 'node[center]', style: { 'background-color': '#fff', color: '#fff', 'font-size': 14, 'font-weight': 600, width: 30, height: 30, 'border-width': 3, 'border-color': '#fff' } },
+            { selector: 'node[tested="none"]', style: { 'border-width': 2, 'border-color': '#f0a23a' } },
+            { selector: 'node[tested="file"], node[tested="symbol"]', style: { 'border-width': 2, 'border-color': '#4ab6c4' } },
+            { selector: 'edge', style: { 'curve-style': 'bezier', 'target-arrow-shape': 'triangle', 'arrow-scale': 0.7, width: 1.3, opacity: 0.7 } },
+            { selector: 'edge.dep', style: { 'line-color': '#6ad28a', 'target-arrow-color': '#6ad28a' } },
+            { selector: 'edge.imp', style: { 'line-color': '#ff6b6b', 'target-arrow-color': '#ff6b6b' } },
+            { selector: 'edge.inferred', style: { 'line-style': 'dashed' } },
+            { selector: 'node[more]', style: { 'background-color': '#1a2030', color: '#8290a8', 'font-size': 10, 'font-style': 'italic', width: 18, height: 18, 'border-width': 0 } },
+            { selector: 'edge.more', style: { 'line-color': '#2a3142', 'target-arrow-color': '#2a3142', 'line-style': 'dotted', opacity: 0.5 } },
+          ],
+        });
+        cy.on('tap', 'node', (e) => { const id = e.target.id(); if (id !== focusId && ix.byId.has(id)) focusOn(id); });
+      };
+
+      // Apply the project's own anti-hairball doctrine to the ego view: show the top VIS-ranked per side at a
+      // legible fixed gap, and route the remainder to a non-clickable "+N more" marker (full totals stay in the
+      // side panel). Caps that collapse 60 nodes into a 12px stripe are exactly what decision #2 forbids.
+      const EGO_VIS = 14, EGO_GAP = 46;
+      const focusOn = (id) => {
+        if (!ix.byId.has(id)) return;
+        focusId = id; mode = 'focus';
+        canvas.style.display = 'none'; tip.style.display = 'none';
+        document.getElementById('cy').style.display = 'block';
+        if (!cy) buildCy();
+        const e = ego(ix, id, { cap: 9999 });
+        const n = ix.byId.get(id);
+        const els = [{ data: { id, label: n.name, color: '#fff', imp: importance(ix, id), center: 1, tested: n.testedHow }, position: { x: 0, y: 0 } }];
+        const seen = new Set([id]);
+        const place = (arr, x, cls) => {
+          const more = arr.length > EGO_VIS ? arr.length - (EGO_VIS - 1) : 0;
+          const vis = more ? arr.slice(0, EGO_VIS - 1) : arr;
+          const rows = vis.length + (more ? 1 : 0);
+          const yOf = (i) => (i - (rows - 1) / 2) * EGO_GAP;
+          vis.forEach((m, i) => { const mn = ix.byId.get(m.id);
+            if (!seen.has(m.id)) { seen.add(m.id); els.push({ data: { id: m.id, label: mn.name, color: segColor(mn.file), imp: m.importance, tested: mn.testedHow }, position: { x, y: yOf(i) } }); }
+            els.push({ data: { id: (cls === 'dep' ? 'd:' : 'i:') + m.id, source: cls === 'dep' ? id : m.id, target: cls === 'dep' ? m.id : id }, classes: cls + (m.kind === 'calls' ? ' inferred' : '') }); });
+          if (more) {
+            const mid = '__more_' + cls + '__';
+            els.push({ data: { id: mid, label: '+' + more + ' more', more: 1 }, position: { x, y: yOf(rows - 1) } });
+            els.push({ data: { id: 'm:' + cls, source: cls === 'dep' ? id : mid, target: cls === 'dep' ? mid : id }, classes: 'more' });
+          }
+        };
+        place(e.dependencies, -540, 'dep');
+        place(e.dependents.filter((d) => !ix.byId.get(d.id) || !ix.byId.get(d.id).isTest), 540, 'imp'); // code only; tests tallied in panel
+        cy.elements().remove(); cy.add(els); cy.layout({ name: 'preset', fit: true, padding: 60 }).run();
+        renderCrumb(); showFocusDetail(id, e);
+        writeHash('#focus=' + id.split('#').join('%23')); // shareable / bookmarkable / survives reload + Back
+      };
+
+      // hash <-> focus deep-link. '/' stays literal (legal in a fragment, readable); only the symbol '#' is encoded.
+      const writeHash = (h) => { if (location.hash !== h) location.hash = h; };
+      const restoreFromHash = () => {
+        const h = location.hash;
+        if (h.startsWith('#focus=')) { const id = h.slice(7).split('%23').join('#'); if (ix.byId.has(id)) { focusOn(id); return true; } }
+        return false;
+      };
+
+      const showMap = () => {
+        mode = 'map';
+        document.getElementById('cy').style.display = 'none';
+        canvas.style.display = 'block';
+        drawTreemap(); renderCrumb(); showMapHelp();
+        writeHash('');
+      };
+
+      // ---------- detail panel ----------
+      const detail = document.getElementById('detail');
+      const showMapHelp = () => {
+        detail.innerHTML = '<div class="help">This is the <b>Map</b>: every box is a file, grouped by folder, '
+          + '<b>sized by blast-rank</b> (how many things depend on it) and colored '
+          + '<span style="color:var(--tested)">tested</span> / <span style="color:var(--untested)">untested ◤</span>.'
+          + '<br><br>A big <span style="color:var(--untested)">amber</span> box = a high-impact file with no test = top risk.'
+          + '<br><br>Click a folder to zoom in. Click a file to see its <b>blast radius</b>. Search jumps to a symbol. '
+          + '<b>Esc</b> steps back.</div>';
+      };
+      const pillFor = (t) => '<span class="pill ' + (t === 'none' ? 'none' : t === 'symbol' ? 'symbol' : 'fileok') + '">' + (t === 'none' ? 'no test' : t + ' tested') + '</span>';
+      const listFor = (title, rows, cls) => {
+        if (!rows.length) return '';
+        const items = rows.slice(0, 18).map((r) => '<a data-goto="' + esc(r.id) + '"><span class="imp">' + r.importance + '</span>'
+          + '<span class="nm">' + esc(ix.byId.get(r.id) ? ix.byId.get(r.id).name : r.id) + '</span>'
+          + '<span class="k ' + (r.kind === 'calls' ? 'tag-inferred' : '') + '">' + (r.kind === 'calls' ? 'inferred' : r.kind) + '</span></a>').join('');
+        const more = rows.length > 18 ? '<div class="more">+' + (rows.length - 18) + ' more</div>' : '';
+        return '<div class="d-list"><h3>' + title + ' (' + rows.length + ')</h3>' + items + more + '</div>';
+      };
+      const isTestNode = (xid) => { const nn = ix.byId.get(xid); return !!(nn && nn.isTest); };
+      const showFocusDetail = (id, e) => {
+        const n = ix.byId.get(id);
+        const b = blast(ix, id, { maxDepth: 3, cap: 9999 });
+        const codeDeps = e.dependents.filter((d) => !isTestNode(d.id)); // tests are coverage, tallied — not breakage
+        const tests = e.testDependentsTotal ? ' <span style="color:var(--muted);font-weight:400;font-size:11px">+' + e.testDependentsTotal + ' tests</span>' : '';
+        detail.innerHTML = '<span class="d-kind">' + esc(n.kind) + '</span> ' + pillFor(n.testedHow)
+          + '<div class="d-name">' + esc(n.name) + '</div><div class="d-file">' + esc(n.file) + (n.line ? ':' + n.line : '') + '</div>'
+          + '<div class="d-metric"><span>Breaks if changed (direct)</span><b class="impact">' + e.codeDependentsTotal + tests + '</b></div>'
+          + '<div class="d-metric"><span>... code within 3 hops</span><b class="impact">' + b.transitiveCount + '</b></div>'
+          + '<div class="d-metric"><span>Depends on (direct)</span><b class="depends">' + e.dependenciesTotal + '</b></div>'
+          + listFor('Breaks if changed', codeDeps, 'imp')
+          + listFor('Depends on', e.dependencies, 'dep');
+      };
+
+      // ---------- interactions ----------
+      let mode = 'map', focusId = null;
+
+      canvas.addEventListener('mousemove', (ev) => {
+        const r = canvas.getBoundingClientRect(); const px = ev.clientX - r.left, py = ev.clientY - r.top;
+        const h = hitAt(px, py);
+        // hitRects are rebuilt every draw, so compare the STABLE tree node, not the throwaway hitRect object —
+        // otherwise the guard is always true and the whole canvas re-renders (+ backing-store realloc) per move.
+        const changed = (h ? h.node : null) !== (hover ? hover.node : null);
+        hover = h;
+        if (changed) drawTreemap();
+        if (h) {
+          const n = h.node;
+          tip.innerHTML = n.isLeaf
+            ? '<b>' + esc(n.path) + '</b><br>blast-rank ' + n.rank + ' · ' + (n.tested === 'none' ? 'no test' : n.tested + ' tested')
+            : '<b>' + esc(n.path) + '</b><br>' + leafCount(n) + ' files';
+          tip.style.display = 'block';
+          const tw = tip.offsetWidth, mw = canvas.parentElement.clientWidth;
+          tip.style.left = Math.min(px + 12, mw - tw - 8) + 'px'; tip.style.top = (py + 14) + 'px';
+        } else tip.style.display = 'none';
+      });
+      canvas.addEventListener('mouseleave', () => { hover = null; tip.style.display = 'none'; drawTreemap(); });
+      canvas.addEventListener('click', (ev) => {
+        const r = canvas.getBoundingClientRect(); const h = hitAt(ev.clientX - r.left, ev.clientY - r.top);
+        if (!h) return;
+        if (h.action === 'focus') focusOn(h.node.fileId);
+        else { tmRoot = h.node; hover = null; drawTreemap(); renderCrumb(); }
+      });
+
+      document.getElementById('crumb').addEventListener('click', (ev) => {
+        const a = ev.target.closest('a'); if (!a) return;
+        if (a.dataset.home !== undefined) { showMap(); return; }
+        const chain = document.getElementById('crumb')._chain;
+        if (chain && a.dataset.i !== undefined) { tmRoot = chain[+a.dataset.i]; showMap(); }
+      });
+      detail.addEventListener('click', (ev) => { const a = ev.target.closest('a'); if (a && a.dataset.goto && ix.byId.has(a.dataset.goto)) focusOn(a.dataset.goto); });
+      document.getElementById('mapbtn').addEventListener('click', () => { tmRoot = TREE; showMap(); });
+
+      const search = document.getElementById('search');
+      search.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter') return;
+        const q = ev.target.value.trim(); if (!q) return;
+        const hits = resolve(ix, q).filter((id) => ix.byId.get(id) && ix.byId.get(id).kind !== 'test');
+        if (hits.length) { focusOn(hits[0]); ev.target.value = ''; }
+      });
+
+      window.addEventListener('resize', () => { if (mode === 'map') drawTreemap(); });
+
+      // Back/forward + paste-a-link restore the focus; Esc steps back (focus -> map, zoomed map -> parent).
+      window.addEventListener('hashchange', () => {
+        const h = location.hash;
+        if (h.startsWith('#focus=')) { const id = h.slice(7).split('%23').join('#'); if (ix.byId.has(id) && !(mode === 'focus' && focusId === id)) focusOn(id); }
+        else if (mode !== 'map') showMap();
+      });
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Escape' || ev.target.tagName === 'INPUT') return;
+        if (mode === 'focus') { tmRoot = TREE; showMap(); }
+        else if (tmRoot && tmRoot.parent) { tmRoot = tmRoot.parent; showMap(); }
+      });
+
+      if (!restoreFromHash()) showMap();
+    </script>
+  </body>
+</html>

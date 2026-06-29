@@ -158,7 +158,7 @@ Then it prints a one-line banner to stderr (`# webway fresh` or `LAGS (N changed
 The viewer and freshness designs each came from cited research (kept as internal design notes). Key conclusions:
 
 - **Never render the whole graph.** A ~3,300-node node-link view is a hairball regardless of layout (Cytoscape maintainers, verified). The fix is *reduction/representation*, not layout: a treemap (no edges) for orientation + a focused ego-graph for impact.
-- **The AI must not get a picture** - it gets a pre-assembled, ranked, hop-bounded, confidence-tagged answer. The old unbounded blast dumped ~7,600 tokens for prisma; bounded+ranked is ~400. Transitive closure is mostly non-actionable (Semgrep: ~2% reachable), so we bound + rank by hops.
+- **The AI must not get a picture** - it gets a pre-assembled, ranked, hop-bounded, confidence-tagged answer. The old unbounded blast dumped ~7,600 tokens for one hub file; bounded+ranked is ~400. Transitive closure is mostly non-actionable (Semgrep: ~2% reachable), so we bound + rank by hops.
 - **Call graphs are inferred and incomplete** (Rice's theorem) - so flag exact vs inferred everywhere; bias to recall, rank precision at query time.
 - **You can't cheaply keep blast live** - the call tier is the ~3s checker; that drove the snapshot+gate design in section 8.
 - **Decided against:** a sub-millisecond incremental graph patch. It only freshens imports (not blast), carries real drift risk, and the full reconcile is the single drift-free writer. Not worth it.

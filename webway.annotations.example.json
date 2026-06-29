@@ -1,5 +1,5 @@
 {
-  "lib/infra/prisma.ts": { "risk": "high", "note": "DB hub; 600+ transitive dependents. Any signature change ripples widely." },
-  "lib/ai/reranker.ts#rerankDocuments": { "note": "Cohere reranker; fails open to raw similarity on error." },
-  "lib/infra/secret-store.ts": { "risk": "high", "note": "Credential store. Touch only with secret-rotation awareness." }
+  "src/db/client.ts": { "risk": "high", "note": "DB hub; many transitive dependents. Any signature change ripples widely." },
+  "src/search/reranker.ts#rerankResults": { "note": "Calls an external service; fails open to a local fallback on error." },
+  "src/auth/session-store.ts": { "risk": "high", "note": "Holds session material. Change only with rotation in mind." }
 }

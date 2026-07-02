@@ -12,6 +12,9 @@ export { SCHEMA_VERSION }
 // scc.ts is included: it computes meta.cycles, which is graph CONTENT. graph-core.mjs, runner.ts, and
 // inline-viewer.ts are intentionally excluded: query/launcher plumbing (runner only decides how build.ts is
 // spawned) and the html-packaging step (inline-viewer shapes only webway.html, never webway.json's content).
+// Every file under src/build/ (extract + assemble, plus later cache/plan) joins automatically via the directory
+// fold below: a forgotten explicit listing would be silent wrong-rules reuse (under-invalidation), while the
+// directory fold's only failure mode is a spurious rebuild — the safe direction.
 const EXTRACTOR_FILES = ['build.ts', 'manifest.ts', 'continuity.ts', 'scc.ts']
 
 export interface ContinuityParts { schema: string; ts: string; extractor: string; tsconfig: string; packageJson: string }
@@ -55,6 +58,14 @@ export const computeContinuityParts = (root: string, toolDir: string): Continuit
     if (fs.existsSync(p)) ex.update(fs.readFileSync(p))
   }
 
+  // src/build/ modules join the extractor fold by directory (see EXTRACTOR_FILES note); missing dir = skip.
+  const buildDir = path.join(toolDir, 'src', 'build')
+  if (fs.existsSync(buildDir)) {
+    for (const name of fs.readdirSync(buildDir).sort()) {
+      ex.update('|build/' + name + ':').update(fs.readFileSync(path.join(buildDir, name)))
+    }
+  }
+
   const fileHash = (f: string): string => {
     const p = path.join(root, f)
     return fs.existsSync(p) ? sha1(fs.readFileSync(p)) : 'absent'
@@ -72,6 +83,14 @@ export const computeContinuityKey = (root: string, toolDir: string): string => {
   for (const f of EXTRACTOR_FILES) {
     const p = path.join(toolDir, 'src', f)
     if (fs.existsSync(p)) h.update('|' + f + ':').update(fs.readFileSync(p))
+  }
+
+  // src/build/ modules join the extractor fold by directory (see EXTRACTOR_FILES note); missing dir = skip.
+  const buildDir = path.join(toolDir, 'src', 'build')
+  if (fs.existsSync(buildDir)) {
+    for (const name of fs.readdirSync(buildDir).sort()) {
+      h.update('|build/' + name + ':').update(fs.readFileSync(path.join(buildDir, name)))
+    }
   }
 
   // tsconfig.json stays whole-bytes: it owns the compiled file set. package.json is narrowed to its

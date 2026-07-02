@@ -36,7 +36,7 @@ Rather not `npm link`? `node <clone>/bin/webway.mjs <verb>` is the same thing.
 
 ## Verbs
 
-`webway build [root]` builds the graph (root defaults to the nearest `tsconfig.json`). Reads run the freshness gate before answering.
+`webway build [root] [--cold]` builds the graph (root defaults to the nearest `tsconfig.json`; `--cold` forces a full rebuild). Reads run the freshness gate before answering.
 
 | verb | answers |
 |---|---|
@@ -54,7 +54,7 @@ Rather not `npm link`? `node <clone>/bin/webway.mjs <verb>` is the same thing.
 | `stats` | graph summary |
 | `init` | build if needed + wire this repo: agent fragment into AGENTS.md/CLAUDE.md, `.webway/` into .gitignore |
 | `open` | open the treemap viewer from this project's `.webway/` |
-| `reconcile` | full rebuild (refreshes call edges + the manifest) |
+| `reconcile` | full rebuild — the drift-free floor (ordinary `build` is incremental) |
 | `watch` | keep the graph warm in the background (debounced, single-flight rebuilds after edits settle) |
 | `install-hooks [root]` | git hooks that rebuild after branch switch / pull / rebase — use watch OR hooks, not both |
 
@@ -62,7 +62,7 @@ Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`; `blast`/
 
 ## For AI agents
 
-**What `init` injects.** `webway init` builds the graph if absent, then maintains a marker-fenced block in `AGENTS.md` (or `CLAUDE.md`, if that is what the repo has) teaching the loop: blast at plan time, impact + its tests before commit, reconcile at task boundaries, the exit-code semantics. Re-running replaces the block in place; it also adds `.webway/` to `.gitignore`.
+**What `init` injects.** `webway init` builds the graph if absent, then maintains a marker-fenced block in `AGENTS.md` (or `CLAUDE.md`, if that is what the repo has) teaching the loop: blast at plan time, impact + its tests before commit, `webway build` to refresh (incremental; `reconcile` forces the full drift-free rebuild), the exit-code semantics. Re-running replaces the block in place; it also adds `.webway/` to `.gitignore`.
 
 **The envelope.** `--json` on any query verb prints a single JSON line; the human freshness banner goes to stderr, never stdout:
 
@@ -80,7 +80,7 @@ Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`; `blast`/
 
 **Programmatic surface.** `import { SCHEMA_VERSION } from 'webway/schema'` for the graph contract (types + version), `'webway/graph-core'` for the traversal engine — the same code the CLI answers with.
 
-**Discipline.** `blast` is a planning tool — run it before editing, not after every edit (your own in-progress edits don't change who the existing callers are). Before committing, run `webway impact` and the tests it names. `reconcile` at task boundaries, not per keystroke. Answers are bounded and ranked because unbounded transitive closure is unreadable: one hub file's raw closure measured ~7,600 tokens; bounded + ranked is ~400.
+**Discipline.** `blast` is a planning tool — run it before editing, not after every edit (your own in-progress edits don't change who the existing callers are). Before committing, run `webway impact` and the tests it names. Refresh with `webway build` at task boundaries — it is incremental (re-derives only changed files plus the dependents their export-surface change can reach); `reconcile` forces the full rebuild when you want the drift-free floor. Answers are bounded and ranked because unbounded transitive closure is unreadable: one hub file's raw closure measured ~7,600 tokens; bounded + ranked is ~400.
 
 ## How it stays honest
 
@@ -89,7 +89,7 @@ Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`; `blast`/
 - **Tested tiers.** `symbol` — a test references the function by name. `file` — a test imports the file but never that symbol: incidental, not real coverage. `none` — no test touches the file. `untested` reports the last two separately instead of one flattering number.
 - **Code vs test fan-in.** `importance` = distinct dependent **code files** (a file that both imports and calls one symbol counts once); test dependents are excluded and surfaced separately (`+N tests`). Coverage stays visible but never inflates rank. The schema-7 rebuild changed this unit, so importance numbers from an older graph are not comparable to new ones — the freshness gate enforces the rebuild (exit 3 on an incompatible graph).
 - **The freshness gate, fail-closed, culprit named.** Every query recomputes the continuity key — a hash of the extractor sources, your `tsconfig.json` + `package.json`, the TypeScript version, and the schema version. A mismatch means the graph was built by different rules: refuse (exit 3) and name the culprit (e.g. `package.json resolution fields changed (deps/exports/imports/type)`). `package.json` now folds only its resolution surface — `dependencies`/`exports`/`imports`/`type`/`overrides`/… — so a `version` or `scripts` edit no longer hard-refuses every query; `tsconfig.json` still folds whole-bytes, because it owns the analysed file set. Then it stat-sweeps every file the graph was built from, re-hashing only the ones whose mtime/size moved (the git-blob sha is the arbiter), and reports drift as a `LAGS` banner naming the files. The whole check is sub-second; reads never block on a rebuild.
-- **Snapshot + gate, not rebuild-per-edit.** Blast depends on call edges, and refreshing those is the type-checker pass — a full build measured ~10s on a 3,300-node repo. Rebuilding per save would pay that per edit; patching only imports would leave blast half-fresh while looking current. So: an accurate snapshot, an honest gate, deliberate rebuilds — `reconcile`, or keep it warm with `watch` or the git hooks (one or the other; both would double-build).
+- **Snapshot + gate, not rebuild-per-edit.** Blast depends on call edges, and refreshing those is the type-checker pass — a full build measured ~10s on a 3,300-node repo. Rebuilding per save would pay that per edit; patching only imports would leave blast half-fresh while looking current. So: an accurate snapshot, an honest gate, deliberate rebuilds — `reconcile`, or keep it warm with `watch` or the git hooks (one or the other; both would double-build). Rebuilds are now incremental — per-file facts are cached in `.webway/webway.cache.json` keyed by the same content shas the freshness gate uses; a rebuild re-derives only changed files plus surface-affected dependents (blast radius applied to the build itself), reassembles the whole graph from facts, and is equivalence-tested byte-identical to a full build; a no-source-change rebuild creates no compiler program at all. Any add/delete, global-script change, rules change (tsconfig/package resolution/TS version/extractor), or cache anomaly falls back to the full ~10s build — fail-closed, never a wrong graph. The build summary reports `re-derived / reused / checker scope` as verifiable structure.
 
 ## Auditing an answer — `--why`
 
@@ -146,7 +146,7 @@ In the repo you analyze: `.webway/webway.json` + `.webway/webway.html` (generate
 ## Caveats
 
 - `calls`, symbol-level `tests`, and `wires` edges are **inferred** — strong hints, not gospel (Rice's theorem). Always surfaced as such, never as a certain "safe".
-- The freshness fast-path trusts mtime+size and re-hashes movers; a content change that preserves *both* (rare: `cp -p`, `tar` restore, coarse-mtime filesystems) can slip the gate. Accepted risk; a `reconcile` always heals it.
+- The freshness fast-path trusts mtime+size and re-hashes movers; a content change that preserves *both* (rare: `cp -p`, `tar` restore, coarse-mtime filesystems) can slip the gate. Accepted risk; a `reconcile` always heals it. The incremental planner inherits exactly this trust boundary (same manifest, same shas) — `reconcile` remains the unconditional re-read.
 - "tested" means a test imports the file (file-level) or references the named symbol (symbol-level) — **not** runtime coverage.
 - `.webway/webway.html` inlines the full graph; on a very large codebase it gets big. It stays gitignored — regenerate, don't commit.
 

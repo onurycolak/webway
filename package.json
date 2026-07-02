@@ -1,6 +1,6 @@
 {
   "name": "webway",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Honest blast-radius for a TypeScript codebase: if I change X, what else breaks — and is it tested? Token-cheap ranked answers for AI agents, plus a self-contained offline treemap for humans.",
   "repository": {
     "type": "git",

@@ -33,7 +33,7 @@ export const runInit = (root: string): number => {
     '- `webway deps <id>` / `webway path <from> <to>` — what it needs / the evidence a link is real.',
     '- `webway untested [dir]` / `webway cycles` — test gaps and dependency cycles.',
     '- `webway dead` — exported symbols with no known references: deletion candidates, caveated (verify before deleting).',
-    '- `webway reconcile` — rebuild at task boundaries (~10s). Don\'t re-check blast after every edit.',
+    '- `webway reconcile` — full drift-free rebuild. Routine refresh is `webway build` (incremental: re-derives only changed files + affected dependents). Don\'t re-check blast after every edit.',
     '',
     '`--json` wraps every answer as { v, freshness, answer } for machine use. Substring ids resolve when unique.',
   ].join('\n')

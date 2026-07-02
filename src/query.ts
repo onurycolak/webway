@@ -36,7 +36,8 @@ if (cmd === 'reconcile') {
   const c = scriptCommand('build')
 
   try {
-    execFileSync(c[0]!, [...c.slice(1), root], { stdio: 'inherit' })
+    // --cold: reconcile is the drift-free floor and must never depend on the planner being right.
+    execFileSync(c[0]!, [...c.slice(1), root, '--cold'], { stdio: 'inherit' })
   } catch {
     process.stderr.write('rebuild failed\n')
     process.exit(1)

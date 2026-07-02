@@ -13,6 +13,9 @@ import { isIgnoredSource } from '../src/manifest'
 import { writeViewerHtml, stripModuleExports } from '../src/inline-viewer'
 import { computeCycles } from '../src/scc'
 import * as core from '../src/graph-core.mjs'
+import { propagate } from '../src/build/plan'
+import type { FileFacts } from '../src/build/extract'
+import type { GEdge } from '../src/schema'
 
 const TOOL_DIR = path.resolve(__dirname, '..')
 const FIXTURE_SRC = path.join(__dirname, 'fixture')
@@ -37,6 +40,15 @@ const eq = (a: unknown, b: unknown, msg: string): void => {
   if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(msg + ' — expected ' + JSON.stringify(b) + ', got ' + JSON.stringify(a))
 }
 const ok = (c: boolean, msg: string): void => { if (!c) throw new Error(msg) }
+// Deterministic serialization (arrays in order, object keys sorted, primitives via JSON.stringify) so byte-identity
+// is judged on content, not key-insertion order. Mirrors continuity.ts's stableJson; no regex — a typeof walk.
+const stableStringify = (v: unknown): string => {
+  if (v === null || v === undefined) return 'null'
+  if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return JSON.stringify(v)
+  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']'
+  const obj = v as Record<string, unknown>
+  return '{' + Object.keys(obj).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(obj[k])).join(',') + '}'
+}
 
 // ---- build the fixture into a temp dir (frozen source copied out so the committed fixture is never mutated) ----
 fs.rmSync(WORK, { recursive: true, force: true })
@@ -531,6 +543,497 @@ check('two disjoint cycles, sorted largest-first', () => {
   eq(c.map((s) => s.length), [3, 2], 'the 3-cycle sorts before the 2-cycle')
   eq([...c[0]!].sort(), ['c', 'd', 'e'], '3-member SCC')
   eq([...c[1]!].sort(), ['a', 'b'], '2-member SCC')
+})
+
+process.stdout.write('\ncontinuity fold (2b):\n')
+check('extractor fold covers build.ts import closure (list + src/build/ + allowlist)', () => {
+  const SRC = path.join(TOOL_DIR, 'src')
+  const FOLDED = ['build.ts', 'manifest.ts', 'continuity.ts', 'scc.ts'] // hashed by name in continuity.ts's EXTRACTOR_FILES
+  // which-project / where-written / how-spawned / packaging-only / version-folded-separately / read-side engine
+  const ALLOWED_NON_CONTENT = ['root.ts', 'paths.ts', 'runner.ts', 'inline-viewer.ts', 'schema.ts', 'graph-core.mjs']
+
+  // '.ts' default; '.mjs' catches graph-core.mjs. Bare (extensionless) specifiers get an extension appended.
+  const resolveLocal = (fromAbs: string, spec: string): string | null => {
+    const base = path.resolve(path.dirname(fromAbs), spec)
+    if (base.endsWith('.ts') || base.endsWith('.mjs')) return fs.existsSync(base) ? base : null
+    if (fs.existsSync(base + '.ts')) return base + '.ts'
+    if (fs.existsSync(base + '.mjs')) return base + '.mjs'
+    return null
+  }
+
+  const seen = new Set<string>()
+  const walk = (abs: string): void => {
+    if (seen.has(abs)) return
+    seen.add(abs)
+    for (const line of fs.readFileSync(abs, 'utf8').split('\n')) {
+      if (!line.includes(" from '")) continue
+      const q1 = line.indexOf("'")
+      const q2 = line.lastIndexOf("'")
+      if (q2 <= q1) continue
+      const spec = line.slice(q1 + 1, q2)
+      if (!spec.startsWith('.')) continue // local specifiers only; build/ modules reach their siblings via '../', not './'
+      const resolved = resolveLocal(abs, spec)
+      if (resolved && resolved.startsWith(SRC + path.sep)) walk(resolved)
+    }
+  }
+  walk(path.join(SRC, 'build.ts'))
+
+  for (const abs of seen) {
+    const rel = path.relative(SRC, abs).split(path.sep).join('/')
+    const covered = FOLDED.includes(rel) || rel.startsWith('build/') || ALLOWED_NON_CONTENT.includes(rel)
+    ok(covered, 'reached ' + rel + ' is neither folded nor under build/ nor allowlisted — extractor drift (fold it or justify it)')
+  }
+})
+
+process.stdout.write('\ncanonical assembly (2b):\n')
+check('two cold builds of one tree are byte-identical (canonical order)', () => {
+  const a = path.join(WORK, 'canon-a')
+  const b = path.join(WORK, 'canon-b')
+  // Build the PRISTINE committed fixture twice; WEBWAY_OUT redirects every artifact so test/fixture stays clean
+  // (the gitignore nudge is env-gated, build.ts:74). Byte-identity minus meta.builtAt is the warm/cold floor.
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), FIXTURE_SRC], { env: { ...process.env, WEBWAY_OUT: a }, stdio: 'pipe' })
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), FIXTURE_SRC], { env: { ...process.env, WEBWAY_OUT: b }, stdio: 'pipe' })
+  ok(!fs.existsSync(path.join(FIXTURE_SRC, '.webway')), 'a WEBWAY_OUT build wrote no .webway into the committed fixture')
+  const ga = JSON.parse(fs.readFileSync(path.join(a, 'webway.json'), 'utf8'))
+  const gb = JSON.parse(fs.readFileSync(path.join(b, 'webway.json'), 'utf8'))
+  delete ga.meta.builtAt
+  delete gb.meta.builtAt
+  ok(stableStringify(ga) === stableStringify(gb), 'two cold builds of the same tree differ after deleting meta.builtAt')
+})
+
+process.stdout.write('\nincremental cache (2b):\n')
+// One tree copied fresh from the pristine fixture, with an annotations sidecar written BEFORE the build so the
+// graph carries an assembly-time truth (owner + tested) the cache entries must NOT. Default out (env2 drops
+// WEBWAY_OUT) so the cache lands beside the graph in CTREE/.webway.
+const CTREE = path.join(WORK, '2b-cache')
+fs.cpSync(FIXTURE_SRC, CTREE, { recursive: true })
+fs.writeFileSync(path.join(CTREE, 'webway.annotations.json'), JSON.stringify({ 'src/core.ts': { owner: 'team-x' } }))
+const cacheStdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), CTREE], { env: env2, stdio: 'pipe', encoding: 'utf8' })
+const cacheGraph = JSON.parse(fs.readFileSync(path.join(CTREE, '.webway', 'webway.json'), 'utf8'))
+const cacheJson = JSON.parse(fs.readFileSync(path.join(CTREE, '.webway', 'webway.cache.json'), 'utf8'))
+
+check('build writes webway.cache.json beside the graph (header + key set)', () => {
+  ok(fs.existsSync(path.join(CTREE, '.webway', 'webway.cache.json')), 'cache file exists beside the graph')
+  eq(cacheJson.continuityKey, cacheGraph.meta.continuityKey, 'cache header continuityKey matches the graph')
+  const fileIds = cacheGraph.nodes.filter((n: { kind: string }) => n.kind === 'file' || n.kind === 'test').map((n: { id: string }) => n.id).sort()
+  eq(Object.keys(cacheJson.entries).sort(), fileIds, 'entries key set == the graph file+test node ids')
+})
+check('cache entries are extraction-pure (no assembly truths)', () => {
+  const gCore = cacheGraph.nodes.find((n: { id: string }) => n.id === 'src/core.ts') as { tested: boolean; annotations?: { owner?: string } }
+  ok(gCore.tested === true, 'the GRAPH core.ts node is tested (an assembly truth)')
+  eq(gCore.annotations?.owner, 'team-x', 'the GRAPH core.ts node carries the annotation')
+  const entry = cacheJson.entries['src/core.ts'] as { nodes: Array<{ id: string; tested: boolean; testedHow: string; annotations?: unknown }> }
+  const entryFile = entry.nodes.find((n) => n.id === 'src/core.ts')!
+  ok(entryFile.tested === false, 'the CACHE core.ts file node is NOT tested')
+  eq(entryFile.testedHow, 'none', 'the CACHE core.ts file node testedHow is none')
+  ok(!('annotations' in entryFile), 'the CACHE core.ts file node has no annotations key')
+  for (const n of entry.nodes) ok(n.tested === false, 'every CACHE node of core.ts is untested: ' + n.id)
+})
+check('meta.build reports the cold mode + summary row printed', () => {
+  eq(cacheGraph.meta.build.mode, 'cold', 'meta.build.mode is cold')
+  eq(cacheGraph.meta.build.rederived, 14, 'rederived == the 14 emitted files')
+  eq(cacheGraph.meta.build.reused, 0, 'reused == 0 on a cold build')
+  ok(cacheStdout.includes('build       : cold'), 'the summary prints the cold build row')
+  // WEBWAY_OUT isolation: a redirected build writes its cache into THAT dir and never touches the default one.
+  const cachePath = path.join(CTREE, '.webway', 'webway.cache.json')
+  const stampBefore = fs.statSync(cachePath).mtimeMs
+  const outDir = path.join(WORK, '2b-cache-out')
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), CTREE], { env: { ...process.env, WEBWAY_OUT: outDir }, stdio: 'pipe' })
+  ok(fs.existsSync(path.join(outDir, 'webway.cache.json')), 'the redirected build wrote its cache into WEBWAY_OUT')
+  eq(fs.statSync(cachePath).mtimeMs, stampBefore, 'the default-dir cache mtime is untouched by a redirected build')
+})
+
+process.stdout.write('\nincremental planner (2b):\n')
+// PURE unit tests of the worklist on synthetic FileFacts — no program, no build. mkEntry fills a minimal
+// type-correct entry; imp is a raw imports candidate (assemble's gate/merge are irrelevant to propagation).
+const mkEntry = (overrides: Partial<FileFacts> = {}): FileFacts => ({
+  isTest: false, globalish: false, surface: { hash: 'h', republishTargets: [] },
+  nodes: [], moduleEdges: [], callEdges: [], testRefs: [], probes: [], ...overrides,
+})
+const imp = (from: string, to: string): GEdge => ({ from, to, kind: 'imports', confidence: 'exact' })
+
+check('body-only change recomputes exactly the dirty file', () => {
+  const entries = { 'a.ts': mkEntry(), 'b.ts': mkEntry({ moduleEdges: [imp('b.ts', 'a.ts')] }) }
+  eq([...propagate(entries, new Set(['a.ts']), new Set<string>())].sort(), ['a.ts'], 'no surface flip -> only a.ts recomputes')
+})
+check('surface change pulls direct dependents, transitive stop holds', () => {
+  const entries = {
+    'a.ts': mkEntry(),
+    'b.ts': mkEntry({ moduleEdges: [imp('b.ts', 'a.ts')] }),
+    'c.ts': mkEntry({ moduleEdges: [imp('c.ts', 'b.ts')] }),
+  }
+  // b imports a, c imports b; a's surface flips. b (direct) recomputes; c does NOT (b re-exports nothing).
+  eq([...propagate(entries, new Set(['a.ts']), new Set(['a.ts']))].sort(), ['a.ts', 'b.ts'], 'reaches b, stops before c')
+})
+check('star chain propagates through republishTargets', () => {
+  const entries = {
+    'impl.ts': mkEntry(),
+    'barrel.ts': mkEntry({ moduleEdges: [imp('barrel.ts', 'impl.ts')], surface: { hash: 'h', republishTargets: ['impl.ts'] } }),
+    'user.ts': mkEntry({ moduleEdges: [imp('user.ts', 'barrel.ts')] }),
+  }
+  // barrel re-exports impl (republishTargets) so the flag rides the conduit through to user.
+  eq([...propagate(entries, new Set(['impl.ts']), new Set(['impl.ts']))].sort(), ['barrel.ts', 'impl.ts', 'user.ts'], 'star conduit reaches user')
+})
+check('named re-export chain propagates the same way', () => {
+  // republishTargets carries the resolved target for named AND star re-exports — propagate can't tell them apart.
+  const entries = {
+    'impl.ts': mkEntry(),
+    'barrel.ts': mkEntry({ moduleEdges: [imp('barrel.ts', 'impl.ts')], surface: { hash: 'h', republishTargets: ['impl.ts'] } }),
+    'user.ts': mkEntry({ moduleEdges: [imp('user.ts', 'barrel.ts')] }),
+  }
+  eq([...propagate(entries, new Set(['impl.ts']), new Set(['impl.ts']))].sort(), ['barrel.ts', 'impl.ts', 'user.ts'], 'named conduit == star conduit')
+})
+check('import-backed local export list propagates (via*/eassign widening)', () => {
+  // g: `import * as ns from ./f; export { ns }` — republishTargets widens to f though the export list is local; h
+  // imports g with NO edge to f, yet must recompute when f gains a name.
+  const entries = {
+    'f.ts': mkEntry(),
+    'g.ts': mkEntry({ moduleEdges: [imp('g.ts', 'f.ts')], surface: { hash: 'h', republishTargets: ['f.ts'] } }),
+    'h.ts': mkEntry({ moduleEdges: [imp('h.ts', 'g.ts')] }),
+  }
+  ok([...propagate(entries, new Set(['f.ts']), new Set(['f.ts']))].includes('h.ts'), 'h reached via g conduit despite no f edge')
+})
+check('testRef targets are dependents', () => {
+  const entries = {
+    'a.ts': mkEntry(),
+    't.test.ts': mkEntry({ isTest: true, testRefs: [{ k: 'symbol', file: 'a.ts', name: 'x' }] }),
+  }
+  ok([...propagate(entries, new Set(['a.ts']), new Set(['a.ts']))].includes('t.test.ts'), 'a test referencing a.ts recomputes on a.ts surface flip')
+})
+
+process.stdout.write('\nincremental equivalence (2b):\n')
+// Every tree here is a FRESH copy of the pristine committed fixture (never the S4-mutated FIXTURE). mkTree copies
+// FIXTURE_SRC + writes any extra files; buildTree spawns build.ts (optionally --cold / into a WEBWAY_OUT dir);
+// warmVsCold builds warm-in-place then cold-into-a-fresh-dir and asserts the two graphs are byte-identical minus
+// meta.builtAt/build — that equivalence IS the wave's product guarantee.
+const env2NoOut = { ...process.env }
+delete env2NoOut.WEBWAY_OUT
+const mkTree = (name: string, extra?: Record<string, string>): string => {
+  const tree = path.join(WORK, '2b-' + name)
+  fs.cpSync(FIXTURE_SRC, tree, { recursive: true })
+  for (const [rel, content] of Object.entries(extra ?? {})) {
+    const p = path.join(tree, rel)
+    fs.mkdirSync(path.dirname(p), { recursive: true })
+    fs.writeFileSync(p, content)
+  }
+  return tree
+}
+const buildTree = (tree: string, opts?: { out?: string; cold?: boolean }): string =>
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), tree, ...(opts?.cold ? ['--cold'] : [])],
+    { env: opts?.out ? { ...process.env, WEBWAY_OUT: opts.out } : env2NoOut, stdio: 'pipe', encoding: 'utf8' })
+const readGraph = (dir: string) => JSON.parse(fs.readFileSync(path.join(dir, 'webway.json'), 'utf8'))
+const warmVsCold = (tree: string, tag: string) => {
+  buildTree(tree) // warm: writes into tree/.webway, which already holds the cache from the prior build
+  const coldDir = path.join(WORK, '2b-cold-' + tag)
+  fs.mkdirSync(coldDir, { recursive: true })
+  buildTree(tree, { out: coldDir }) // a fresh out dir has no cache -> a guaranteed cold build of the same tree
+  const w = readGraph(path.join(tree, '.webway'))
+  const c = readGraph(coldDir)
+  const wb = w.meta.build
+  delete w.meta.builtAt
+  delete c.meta.builtAt
+  delete w.meta.build
+  delete c.meta.build
+  eq(stableStringify(w), stableStringify(c), tag + ': warm must equal fresh cold')
+  return wb
+}
+
+check('body-only edit re-derives exactly one file (warm ≡ cold)', () => {
+  const t = mkTree('body')
+  const cold0 = buildTree(t) // initial cold build seeds the cache
+  ok(cold0.includes('build       : cold'), 'the initial build is cold, got: ' + cold0)
+  // Body edit: 'return 1' -> 'return 11'. Replace the exact line (a whole-file split/join would also rewrite the
+  // new 'return 11' on a rerun); no regex — split('\n') + index match, then a per-line split/join on that line.
+  const corePath = path.join(t, 'src', 'core.ts')
+  const lines = fs.readFileSync(corePath, 'utf8').split('\n')
+  const idx = lines.findIndex((l) => l.includes('return 1'))
+  ok(idx >= 0, 'core.ts has a return 1 line')
+  lines[idx] = lines[idx].split('return 1').join('return 11')
+  fs.writeFileSync(corePath, lines.join('\n'))
+  const wb = warmVsCold(t, 'body')
+  eq(wb.mode, 'incremental', 'a body edit stays incremental')
+  eq(wb.rederived, 1, 'exactly one file re-derived')
+  eq(wb.reused, 13, 'the other 13 files reused')
+})
+check('export-surface change pulls dependents incl. the test, transitive stop holds', () => {
+  const t = mkTree('surface')
+  buildTree(t)
+  fs.appendFileSync(path.join(t, 'src', 'core.ts'), '\nexport const zz = 1\n')
+  const wb = warmVsCold(t, 'surface')
+  // core.ts (dirty + surface flip) + consumer.ts (imports/uses core) + test/core.test.ts (testRefs); app.ts stays
+  // reused because consumer's OWN surface never flips, so propagation stops at core's direct dependents.
+  eq(wb.rederived, 3, 'core + consumer + the test re-derive; app.ts does not')
+})
+check('sidecar-only change reassembles with NO program', () => {
+  const t = mkTree('sidecar')
+  buildTree(t)
+  fs.writeFileSync(path.join(t, 'webway.annotations.json'), JSON.stringify({ 'src/core.ts': { owner: 'team-y' } }))
+  const wb = warmVsCold(t, 'sidecar')
+  eq(wb.rederived, 0, 'no file re-derived (a sidecar is assembly-time, not extraction)')
+  eq(wb.checkerFiles, 0, 'no compiler program created at all')
+  const coreNode = readGraph(path.join(t, '.webway')).nodes.find((n: { id: string }) => n.id === 'src/core.ts')
+  eq(coreNode.annotations?.owner, 'team-y', 'the warm graph applied the new annotation')
+})
+check('no-op rebuild is program-free and advances builtAt', () => {
+  const t = mkTree('noop')
+  buildTree(t)
+  const before = readGraph(path.join(t, '.webway')).meta.builtAt
+  const wb = warmVsCold(t, 'noop')
+  eq(wb.rederived, 0, 'no source change -> nothing re-derived')
+  ok(readGraph(path.join(t, '.webway')).meta.builtAt >= before, 'builtAt was re-stamped (>= the prior build)')
+})
+check('corrupt cache falls back to cold and stays correct', () => {
+  const t = mkTree('corrupt')
+  buildTree(t)
+  fs.writeFileSync(path.join(t, '.webway', 'webway.cache.json'), 'not json')
+  const wb = warmVsCold(t, 'corrupt')
+  eq(wb.mode, 'cold', 'an unparseable cache floors to cold')
+  ok(String(wb.coldReason).includes('cache'), 'coldReason names the cache, got: ' + wb.coldReason)
+})
+check('reconcile forces the full cold rebuild', () => {
+  const t = mkTree('reconcile')
+  buildTree(t)
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'reconcile'], { cwd: t, stdio: 'pipe' })
+  const g = readGraph(path.join(t, '.webway'))
+  eq(g.meta.build.mode, 'cold', 'reconcile rebuilds cold')
+  ok(String(g.meta.build.coldReason).includes('--cold'), 'reconcile passes --cold, got: ' + g.meta.build.coldReason)
+})
+
+// The full equivalence battery: each scenario ends with the warmVsCold byte-equivalence (the wave's product
+// guarantee); the count/mode/coldReason assertions prove the SCOPING claim on top of the identical output.
+check('export rename ripples through named + star conduits (warm ≡ cold)', () => {
+  const t = mkTree('chains', {
+    'src/chain-impl.ts': 'export const chained = (): number => 1\nexport const chainedAlt = (): number => 2\n',
+    'src/chain-barrel.ts': "export { chained } from './chain-impl'\n",
+    'src/chain-star.ts': "export * from './chain-impl'\n",
+    'src/chain-user.ts': "import { chained } from './chain-barrel'\nexport const cu = (): number => chained()\n",
+    'src/chain-star-user.ts': "import { chainedAlt } from './chain-star'\nexport const csu = (): number => chainedAlt()\n",
+  })
+  buildTree(t)
+  // Rename the export chained -> chainedX (whole-file rewrite, deterministic); barrel/star's re-export and
+  // user/star-user's import of chained now dangle — warm ≡ cold must agree those edges are gone.
+  fs.writeFileSync(path.join(t, 'src', 'chain-impl.ts'), 'export const chainedX = (): number => 1\nexport const chainedAlt = (): number => 2\n')
+  const wb = warmVsCold(t, 'chains')
+  // impl (dirty + surface flip) + barrel/star (cached-edge dependents that republish impl) + user/star-user
+  // (flagged through the barrel/star conduits) = 5; the base fixture's 14 files stay reused.
+  eq(wb.rederived, 5, 'impl + barrel + star + user + star-user re-derive')
+})
+check('a NEW name reaches a consumer with no prior edge (propagation proof)', () => {
+  const t = mkTree('killer', {
+    'src/k-impl.ts': 'export const k1 = (): number => 1\n',
+    'src/k-barrel.ts': "export { k1, kNew } from './k-impl'\n",
+    'src/k-user.ts': "import { kNew } from './k-barrel'\nexport const ku = (): number => 1\n",
+  })
+  buildTree(t) // kNew dangles (no diagnostics gate); k-user's ONLY cached edge is imports -> k-barrel
+  fs.appendFileSync(path.join(t, 'src', 'k-impl.ts'), 'export const kNew = (): number => 9\n')
+  const wb = warmVsCold(t, 'killer')
+  eq(wb.rederived, 3, 'impl + barrel (republishTargets) + user (dependent of the flagged barrel)')
+  // A dependents-only planner without conduit propagation never re-derives k-user, so this brand-new uses edge
+  // would be missing warm — warm ≡ cold already passed, so assert the edge really is present.
+  const w = readGraph(path.join(t, '.webway'))
+  ok(w.edges.some((e: { from: string; to: string; kind: string; confidence: string }) =>
+    e.from === 'src/k-user.ts' && e.to === 'src/k-impl.ts#kNew' && e.kind === 'uses' && e.confidence === 'exact'),
+    'warm graph carries the new k-user -> k-impl#kNew uses/exact edge')
+})
+check('type-only flip re-derives one file, flags flip (warm ≡ cold)', () => {
+  const t = mkTree('tonly')
+  buildTree(t)
+  // Flip `import type { Widget }` -> `import { Widget }` by line-index replace (no regex, no whole-file join).
+  const ctPath = path.join(t, 'src', 'consumer-t.ts')
+  const lines = fs.readFileSync(ctPath, 'utf8').split('\n')
+  const idx = lines.findIndex((l) => l.includes("import type { Widget } from './types'"))
+  ok(idx >= 0, 'consumer-t.ts has the type-only import line')
+  lines[idx] = "import { Widget } from './types'"
+  fs.writeFileSync(ctPath, lines.join('\n'))
+  const wb = warmVsCold(t, 'tonly')
+  eq(wb.rederived, 1, 'only consumer-t.ts re-derives (its export surface never flipped)')
+  const w = readGraph(path.join(t, '.webway'))
+  const e = w.edges.find((x: { from: string; to: string; kind: string; typeOnly?: boolean }) =>
+    x.from === 'src/consumer-t.ts' && x.to === 'src/types.ts' && x.kind === 'imports')
+  ok(!!e, 'the imports edge exists')
+  eq(e.typeOnly, undefined, 'typeOnly cleared once it is a value import')
+})
+check('test-file-only change refolds tested tiers globally from cache', () => {
+  const t = mkTree('tfile')
+  buildTree(t)
+  const pre = readGraph(path.join(t, '.webway'))
+  eq(pre.nodes.find((n: { id: string }) => n.id === 'src/orphan.ts#orphanFn').testedHow, 'none', 'pre-state: orphanFn is untested')
+  fs.appendFileSync(path.join(t, 'test', 'core.test.ts'), "import { orphanFn } from '../src/orphan'\nif (orphanFn() !== 3) throw new Error('x')\n")
+  const wb = warmVsCold(t, 'tfile')
+  eq(wb.rederived, 1, 'only the test file re-derives')
+  // orphan.ts is NOT re-extracted (cached), yet assembly refolds its tested flags from the merged testRefs.
+  const w = readGraph(path.join(t, '.webway'))
+  eq(w.nodes.find((n: { id: string }) => n.id === 'src/orphan.ts#orphanFn').testedHow, 'symbol', 'orphanFn now symbol-tested from cache')
+  ok(w.nodes.find((n: { id: string }) => n.id === 'src/orphan.ts').tested === true, 'orphan.ts file node now tested')
+})
+check('deletion forces cold (and stays correct)', () => {
+  const t = mkTree('del')
+  buildTree(t)
+  fs.rmSync(path.join(t, 'src', 'orphan.ts'))
+  const wb = warmVsCold(t, 'del')
+  eq(wb.mode, 'cold', 'a deleted file floors to cold')
+  ok(String(wb.coldReason).includes('deleted'), 'coldReason names the deletion, got: ' + wb.coldReason)
+  ok(!readGraph(path.join(t, '.webway')).nodes.some((n: { id: string }) => n.id === 'src/orphan.ts'), 'the deleted file has no node')
+})
+check('addition forces cold', () => {
+  const t = mkTree('add')
+  buildTree(t)
+  fs.writeFileSync(path.join(t, 'src', 'late.ts'), "import { coreFn } from './core'\nexport const late = (): number => coreFn()\n")
+  const wb = warmVsCold(t, 'add')
+  eq(wb.mode, 'cold', 'an added file floors to cold')
+  ok(String(wb.coldReason).includes('added'), 'coldReason names the addition, got: ' + wb.coldReason)
+  ok(readGraph(path.join(t, '.webway')).nodes.some((n: { id: string }) => n.id === 'src/late.ts'), 'the added file is in the cold graph')
+})
+
+// (7) globalish: a script file declares import-less globals. Built once, mutated across the two phase checks.
+const gt = mkTree('globals', {
+  'src/globals.ts': 'function globalHelper(): number {\n  return 7\n}\n',
+  'src/gcaller.ts': 'export const useG = (): number => globalHelper()\n',
+})
+buildTree(gt)
+check('globalish caller re-derives warm with the calls edge intact', () => {
+  // Sanity: the scenario is real — a module resolves a bare call into the script's global.
+  const g0 = readGraph(path.join(gt, '.webway'))
+  ok(g0.edges.some((e: { from: string; to: string; kind: string }) =>
+    e.from === 'src/gcaller.ts#useG' && e.to === 'src/globals.ts#globalHelper' && e.kind === 'calls'),
+    'the initial cold graph has the global calls edge')
+  fs.appendFileSync(path.join(gt, 'src', 'gcaller.ts'), '\n// probe\n')
+  const wb = warmVsCold(gt, 'globals-a')
+  eq(wb.mode, 'incremental', 'a caller-body edit stays incremental')
+  eq(wb.rederived, 1, 'only gcaller.ts re-derives')
+  // globals.ts joined the scoped rootNames, so the checker still resolves the bare call warm — edge survives.
+  const w = readGraph(path.join(gt, '.webway'))
+  ok(w.edges.some((e: { from: string; to: string; kind: string }) =>
+    e.from === 'src/gcaller.ts#useG' && e.to === 'src/globals.ts#globalHelper' && e.kind === 'calls'),
+    'the calls edge survives the incremental rebuild')
+})
+check('globalish content change forces cold', () => {
+  // Editing a script's global body is edge-invisible to its callers, so cold is the only airtight answer.
+  const gp = path.join(gt, 'src', 'globals.ts')
+  const gl = fs.readFileSync(gp, 'utf8').split('\n')
+  const gi = gl.findIndex((l) => l.includes('return 7'))
+  gl[gi] = gl[gi].split('return 7').join('return 8')
+  fs.writeFileSync(gp, gl.join('\n'))
+  const wb = warmVsCold(gt, 'globals-b')
+  eq(wb.mode, 'cold', 'a globalish content change floors to cold')
+  ok(String(wb.coldReason).includes('global'), 'coldReason names the global-script change, got: ' + wb.coldReason)
+})
+
+// (8)/(9) trigger-4: outside.ts sits at the tree ROOT, outside tsconfig's include (src/**, test/**) — pulled into
+// the program only by the import. Built once; (8) drops the import, (9) restores it on the SAME tree.
+const xt = mkTree('t4b', {
+  'outside.ts': 'export const OUT = 1\n',
+  'src/importer-x.ts': "import { OUT } from '../outside'\nexport const useOut = (): number => OUT\n",
+})
+buildTree(xt)
+check('trigger-4(b): dropping the last import of an unglobbed file forces cold (no ghost node)', () => {
+  ok(readGraph(path.join(xt, '.webway')).nodes.some((n: { id: string }) => n.id === 'outside.ts'), 'the cold graph pulled outside.ts in')
+  // useOut's own surface (decl|useOut|function) is unchanged, so only trigger-4 can catch the dropped import.
+  fs.writeFileSync(path.join(xt, 'src', 'importer-x.ts'), 'export const useOut = (): number => 1\n')
+  const wb = warmVsCold(xt, 't4b')
+  eq(wb.mode, 'cold', 'the dropped import floors to cold via trigger-4(b)')
+  ok(String(wb.coldReason).includes('membership'), 'coldReason names the membership change, got: ' + wb.coldReason)
+  ok(!readGraph(path.join(xt, '.webway')).nodes.some((n: { id: string }) => n.id === 'outside.ts'), 'the orphaned outside.ts leaves no ghost node')
+})
+check('trigger-4(a): re-referencing an unglobbed newcomer forces cold (node restored)', () => {
+  // The cache now reflects the no-outside cold build, so restoring the import makes outside.ts a fresh newcomer.
+  fs.writeFileSync(path.join(xt, 'src', 'importer-x.ts'), "import { OUT } from '../outside'\nexport const useOut = (): number => OUT\n")
+  const wb = warmVsCold(xt, 't4a')
+  eq(wb.mode, 'cold', 'the re-referenced newcomer floors to cold via trigger-4(a)')
+  ok(String(wb.coldReason).includes('membership'), 'coldReason names the membership change, got: ' + wb.coldReason)
+  const w = readGraph(path.join(xt, '.webway'))
+  ok(w.nodes.some((n: { id: string }) => n.id === 'outside.ts'), 'outside.ts node restored')
+  ok(w.edges.some((e: { from: string; to: string; kind: string }) =>
+    e.from === 'src/importer-x.ts' && e.to === 'outside.ts' && e.kind === 'imports'), 'the imports edge is restored')
+})
+
+// (2b-8) Resolution probes close the audit's unglobbed-membership under-invalidation hole. aux/ sits OUTSIDE the
+// fixture tsconfig include (src/**, test/**), so an import-only target there is invisible to listSources add-detection
+// (never in diff.added) — only a recorded probe catches its (re)appearance. These are the N6/N7 audit repros.
+check('probes record unglobbed import-only targets; the common case stays probe-free', () => {
+  const t = mkTree('probes', {
+    'aux/outside.ts': 'export const OUT = 1\n',
+    'src/importer-out.ts': "import { OUT } from '../aux/outside'\nexport const useOut = (): number => OUT\n",
+  })
+  buildTree(t)
+  const cache = JSON.parse(fs.readFileSync(path.join(t, '.webway', 'webway.cache.json'), 'utf8'))
+  eq(cache.entries['src/importer-out.ts'].probes, [{ spec: '../aux/outside', resolved: 'aux/outside.ts' }], 'the import-only target is probed to its rel')
+  eq(cache.entries['src/consumer.ts'].probes, [], 'a plain in-glob importer records no probes')
+  ok(readGraph(path.join(t, '.webway')).nodes.some((n: { id: string }) => n.id === 'aux/outside.ts'), 'the import pulled aux/outside.ts into the graph')
+})
+check('N6: restoring a deleted import-only file forces cold via the probe (no silent stale reuse)', () => {
+  const t = mkTree('n6', {
+    'aux/outside.ts': 'export const OUT = 1\n',
+    'src/importer-out.ts': "import { OUT } from '../aux/outside'\nexport const useOut = (): number => OUT\n",
+  })
+  const cold0 = buildTree(t)
+  ok(cold0.includes('build       : cold'), 'the initial build is cold, got: ' + cold0)
+  const auxPath = path.join(t, 'aux', 'outside.ts')
+  const bytes = fs.readFileSync(auxPath)
+  // Delete: aux/outside.ts is a manifest key, so diff.deleted fires -> cold.
+  fs.rmSync(auxPath)
+  buildTree(t)
+  const del = readGraph(path.join(t, '.webway'))
+  eq(del.meta.build.mode, 'cold', 'the deletion floors to cold')
+  ok(String(del.meta.build.coldReason).includes('deleted'), 'coldReason names the deletion, got: ' + del.meta.build.coldReason)
+  // Restore byte-identical: NOT a globbed add, importer unchanged -> pre-fix this was a false incremental no-op that
+  // reused every fact and silently dropped the node + edges. The recorded probe is the only thing that can catch it.
+  fs.writeFileSync(auxPath, bytes)
+  buildTree(t)
+  const w = readGraph(path.join(t, '.webway'))
+  eq(w.meta.build.mode, 'cold', 'the restore floors to cold via the probe')
+  ok(String(w.meta.build.coldReason).includes('import resolution changed'), 'coldReason names the resolution change, got: ' + w.meta.build.coldReason)
+  ok(w.nodes.some((n: { id: string }) => n.id === 'aux/outside.ts'), 'aux/outside.ts node restored')
+  ok(w.edges.some((e: { from: string; to: string; kind: string }) =>
+    e.from === 'src/importer-out.ts' && e.to === 'aux/outside.ts' && e.kind === 'imports'), 'the importer edge is restored')
+  // The restored warm graph must equal a fresh cold build of the identical tree.
+  const coldDir = path.join(WORK, '2b-cold-n6')
+  fs.mkdirSync(coldDir, { recursive: true })
+  buildTree(t, { out: coldDir })
+  const c = readGraph(coldDir)
+  delete w.meta.builtAt
+  delete c.meta.builtAt
+  delete w.meta.build
+  delete c.meta.build
+  eq(stableStringify(w), stableStringify(c), 'N6: restored warm graph equals a fresh cold build')
+})
+check('N7: a dangling import that later resolves forces cold via the probe', () => {
+  const t = mkTree('n7', {
+    'src/ghost-user.ts': "import { G } from '../aux/ghost'\nexport const useG = (): number => 0\n",
+  })
+  const cold0 = buildTree(t)
+  ok(cold0.includes('build       : cold'), 'the initial build is cold, got: ' + cold0)
+  const cache = JSON.parse(fs.readFileSync(path.join(t, '.webway', 'webway.cache.json'), 'utf8'))
+  eq(cache.entries['src/ghost-user.ts'].probes, [{ spec: '../aux/ghost', resolved: null }], 'the dangling specifier is probed as null')
+  // Create the target in an unglobbed location: not a globbed add -> only the probe can catch the new resolution.
+  fs.mkdirSync(path.join(t, 'aux'), { recursive: true })
+  fs.writeFileSync(path.join(t, 'aux', 'ghost.ts'), 'export const G = 1\n')
+  buildTree(t)
+  const w = readGraph(path.join(t, '.webway'))
+  eq(w.meta.build.mode, 'cold', 'the now-resolving import floors to cold')
+  ok(String(w.meta.build.coldReason).includes('import resolution changed'), 'coldReason names the resolution change, got: ' + w.meta.build.coldReason)
+  ok(w.nodes.some((n: { id: string }) => n.id === 'aux/ghost.ts'), 'aux/ghost.ts node created')
+  const coldDir = path.join(WORK, '2b-cold-n7')
+  fs.mkdirSync(coldDir, { recursive: true })
+  buildTree(t, { out: coldDir })
+  const c = readGraph(coldDir)
+  delete w.meta.builtAt
+  delete c.meta.builtAt
+  delete w.meta.build
+  delete c.meta.build
+  eq(stableStringify(w), stableStringify(c), 'N7: warm graph equals a fresh cold build')
+})
+check('a live probe does not false-cold the no-op rebuild', () => {
+  const t = mkTree('probe-noop', {
+    'aux/outside.ts': 'export const OUT = 1\n',
+    'src/importer-out.ts': "import { OUT } from '../aux/outside'\nexport const useOut = (): number => OUT\n",
+  })
+  buildTree(t) // cold, seeds the cache with the import-only probe
+  const out = buildTree(t) // no change -> the probe re-resolves to the SAME value -> incremental, nothing re-derived
+  const g = readGraph(path.join(t, '.webway'))
+  eq(g.meta.build.mode, 'incremental', 'a stable probe keeps the no-op rebuild incremental')
+  eq(g.meta.build.rederived, 0, 'nothing re-derived')
+  ok(out.includes('0 re-derived'), 'the summary row confirms the probe-free no-op, got: ' + out)
 })
 
 fs.rmSync(WORK, { recursive: true, force: true })

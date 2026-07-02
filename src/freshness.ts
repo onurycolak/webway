@@ -59,5 +59,5 @@ export const freshnessBanner = (r: FreshnessReport): string => {
   if (r.added.length) bits.push(r.added.length + ' added')
   if (r.deleted.length) bits.push(r.deleted.length + ' deleted')
 
-  return '# webway LAGS (' + bits.join(', ') + ' since build): these files moved; ALL their edges (imports/calls/tests/blast) may be stale until reconcile. Reconcile: webway reconcile'
+  return '# webway LAGS (' + bits.join(', ') + ' since build): these files moved; ALL their edges (imports/calls/tests/blast) may be stale until rebuild. Refresh: webway build (incremental; webway reconcile forces the full rebuild)'
 }

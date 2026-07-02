@@ -9,6 +9,9 @@ import * as path from 'node:path'
 export const WEBWAY_DIRNAME = '.webway'
 export const GRAPH_JSON = 'webway.json'
 export const GRAPH_HTML = 'webway.html'
+// Build-side incremental cache: build is its WRITER and sole READER, so both ends honor WEBWAY_OUT — the
+// reader/writer asymmetry above protects query-time readers, which never touch the cache.
+export const CACHE_JSON = 'webway.cache.json'
 export const webwayDir = (root: string): string => path.join(root, WEBWAY_DIRNAME)
 export const graphJsonPath = (root: string): string => path.join(webwayDir(root), GRAPH_JSON)
 export const graphHtmlPath = (root: string): string => path.join(webwayDir(root), GRAPH_HTML)

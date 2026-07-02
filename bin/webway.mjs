@@ -15,7 +15,7 @@ const cmd = argv[0]
 const HELP = `webway — honest blast-radius for a TypeScript codebase
   if I change X, what else breaks, and is it tested?
 
-  webway build [root]          build / refresh the graph (root defaults to the nearest tsconfig.json)
+  webway build [root] [--cold]  build / refresh the graph incrementally (--cold forces the full rebuild; root defaults to the nearest tsconfig.json)
   webway blast <id|substr>     who breaks if you change this (ranked, hop-bounded, exact vs inferred)
   webway tests <id|substr>     which test files exercise this, transitively (run these before/after changing it)
   webway impact [--staged|--since <ref>]  union blast of the diff (default: everything changed since the graph was built) + tests to run
@@ -29,7 +29,7 @@ const HELP = `webway — honest blast-radius for a TypeScript codebase
   webway cycles                dependency cycles (non-trivial SCCs)
   webway stats                 graph summary
   webway init                  build + wire this repo (agent fragment into AGENTS.md/CLAUDE.md, .gitignore)
-  webway reconcile             full rebuild
+  webway reconcile             full drift-free rebuild (build --cold)
   webway watch                 keep the graph warm in the background (debounced, single-flight)
   webway install-hooks [root]  git hooks that refresh after branch switch / pull / rebase
   webway open                  open the treemap viewer (from this project's .webway/)

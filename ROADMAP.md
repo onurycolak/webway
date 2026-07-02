@@ -15,6 +15,7 @@ The order is intent, not a schedule; nothing here is a dated promise. Items move
 - **`--why` receipts.** `blast`/`deps <seed> --why <dep>` prints the evidence chain behind an answer — per-hop kind and confidence, chain confidence, cycle marker — so a surprising row is auditable, not just asserted.
 - **Per-project state.** Everything generated lives in `<your-repo>/.webway/`, gitignored; the hand-kept sidecars (annotations, wires) stay at your repo root, committable and PR-reviewable.
 - **The freshness gate, culprit named.** Every query re-checks that the graph was built by the same rules; a mismatch refuses (exit 3) and names what changed. Source drift since the build shows as a LAGS banner naming the files.
+- **Incremental builds.** A rebuild re-derives only changed files plus the dependents their export-surface change can reach, driven by a per-file facts cache keyed on content shas; adds/deletes, global-script changes, and any rules change fall back to the full build; warm and cold builds are equivalence-tested byte-identical; `reconcile` stays the drift-free floor.
 - **The three-lens offline viewer.** One self-contained HTML file, no server, no network:
   - the treemap — every file a box, blast-sized, tested vs untested;
   - focus — one node's dependencies on one side, dependents on the other, tests tallied;
@@ -25,7 +26,6 @@ The order is intent, not a schedule; nothing here is a dated promise. Items move
 The graph gets sharper before it gets bigger.
 
 - **Diff-aware impact.** Classify each changed file: interface change (the export surface moved → reference sites, exact) vs behavior change (body only → call-reachable, inferred). Same diff, much tighter answer. Deferred — groundwork shipped in schema 7 (`GNode.endLine`) + `--since` ref validation; remaining: old export-surface comparison + a no-regex hunk parser.
-- **Incremental builds.** Recompute only the changed files plus the dependents their export-surface change can reach — blast radius applied to the build itself. A full `reconcile` stays the floor that heals everything.
 
 ## Then — resident
 

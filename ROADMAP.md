@@ -11,6 +11,8 @@ The order is intent, not a schedule; nothing here is a dated promise. Items move
   - `tests` — which test files exercise it, transitively.
   - `impact` — union blast of your diff plus the tests to run.
   - `init` — wire the graph into AGENTS.md / CLAUDE.md so agents actually reach for it.
+- **Symbol-level `uses` edges.** Named imports and named re-exports resolve to the declaring symbol (through barrel aliases), so `blast` answers at symbol granularity with exact edges — and `dead` lists exports nothing references, caveated because dynamic access exists.
+- **`--why` receipts.** `blast`/`deps <seed> --why <dep>` prints the evidence chain behind an answer — per-hop kind and confidence, chain confidence, cycle marker — so a surprising row is auditable, not just asserted.
 - **Per-project state.** Everything generated lives in `<your-repo>/.webway/`, gitignored; the hand-kept sidecars (annotations, wires) stay at your repo root, committable and PR-reviewable.
 - **The freshness gate, culprit named.** Every query re-checks that the graph was built by the same rules; a mismatch refuses (exit 3) and names what changed. Source drift since the build shows as a LAGS banner naming the files.
 - **The three-lens offline viewer.** One self-contained HTML file, no server, no network:
@@ -22,9 +24,7 @@ The order is intent, not a schedule; nothing here is a dated promise. Items move
 
 The graph gets sharper before it gets bigger.
 
-- **Symbol-level `uses` edges.** Resolve named imports between code files — today that resolution powers test edges only — so blast can answer at symbol granularity with exact edges. That also unlocks an honest `dead` verb for exports nothing uses (caveated, because dynamic access exists).
-- **Diff-aware impact.** Classify each changed file: interface change (the export surface moved → reference sites, exact) vs behavior change (body only → call-reachable, inferred). Same diff, much tighter answer.
-- **`--why` receipts.** The traversal already knows how it reached every node; expose the evidence chain so an answer is auditable, not just asserted.
+- **Diff-aware impact.** Classify each changed file: interface change (the export surface moved → reference sites, exact) vs behavior change (body only → call-reachable, inferred). Same diff, much tighter answer. Deferred — groundwork shipped in schema 7 (`GNode.endLine`) + `--since` ref validation; remaining: old export-surface comparison + a no-regex hunk parser.
 - **Incremental builds.** Recompute only the changed files plus the dependents their export-surface change can reach — blast radius applied to the build itself. A full `reconcile` stays the floor that heals everything.
 
 ## Then — resident

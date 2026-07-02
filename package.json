@@ -1,6 +1,6 @@
 {
   "name": "webway",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Honest blast-radius for a TypeScript codebase: if I change X, what else breaks — and is it tested? Token-cheap ranked answers for AI agents, plus a self-contained offline treemap for humans.",
   "repository": {
     "type": "git",
@@ -52,9 +52,9 @@
     }
   },
   "devDependencies": {
-    "typescript": "^5.0.0",
     "@types/node": "^20.0.0",
-    "esbuild": "^0.24.0"
+    "esbuild": "^0.24.0",
+    "typescript": "^5.0.0"
   },
   "keywords": [
     "dependency-graph",

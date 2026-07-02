@@ -7,6 +7,7 @@ export const indexGraph = (graph) => {
   const byId = new Map(graph.nodes.map((n) => [n.id, n]))
   const kind = new Map()
   const conf = new Map()
+  const typeOnly = new Map()
   const symbolsByFile = new Map()
 
   for (const e of graph.edges) {
@@ -17,6 +18,8 @@ export const indexGraph = (graph) => {
       kind.set(k, e.kind)
       conf.set(k, e.confidence)
     }
+    // pair is type-only iff EVERY edge on it is — one runtime edge proves runtime.
+    typeOnly.set(k, (typeOnly.has(k) ? typeOnly.get(k) : true) && !!e.typeOnly)
   }
 
   for (const n of graph.nodes) {
@@ -33,19 +36,23 @@ export const indexGraph = (graph) => {
   const cycles = (graph.meta && graph.meta.cycles) || []
   for (let i = 0; i < cycles.length; i++) for (const cid of cycles[i]) cycleOf.set(cid, i)
 
-  return { graph, byId, kind, conf, adj: graph.adjacency || {}, symbolsByFile, cycleOf }
+  return { graph, byId, kind, conf, typeOnly, adj: graph.adjacency || {}, symbolsByFile, cycleOf }
 }
 
-// CODE fan-in = how many things depend on id, EXCLUDING test edges (what breaks if you change it).
-// Folding tests into the count conflates two questions inside one integer — the same honesty split as
-// exact/inferred. Verified equivalent to subtracting `tests` in-edges: every `tests` edge originates from a
-// test node, and test nodes emit only `tests` edges.
+// CODE fan-in = how many DISTINCT DEPENDENT FILES break if you change id, EXCLUDING tests. After symbol-level
+// uses, one real dependency appears as two nodes (the importing FILE via uses + the calling SYMBOL via calls);
+// counting nodes would score called imports twice. Distinct dependent files = "how many files break" — tests
+// still excluded (same honesty split); unknown ids still count as themselves (defensive, matches today).
 export const fanIn = (ix, id) => {
   const a = ix.adj[id]
   if (!a) return 0
-  let n = 0
-  for (const d of a.dependedOnBy) { const nd = ix.byId.get(d); if (!nd || !nd.isTest) n++ }
-  return n
+  const files = new Set()
+  for (const d of a.dependedOnBy) {
+    const nd = ix.byId.get(d)
+    if (nd && nd.isTest) continue
+    files.add(nd ? (nd.file || d) : d)
+  }
+  return files.size
 }
 
 // Tests that exercise id (the complement of code fan-in). Surfaced beside importance so blast still tells
@@ -78,7 +85,7 @@ const walk = (ix, id, dir, opts) => {
   const cap = opts && opts.cap != null ? opts.cap : 40
   const seedSet = new Set(seedsFor(ix, id))
   const seedCycle = ix.cycleOf ? ix.cycleOf.get(id) : undefined // defined only if the queried node is in a cycle
-  const seen = new Map() // nid -> { depth, from }: `from` is the node that first discovered nid
+  const seen = new Map() // nid -> { depth, from, chainExact, chainTypeOnly }: `from` first discovered nid; chain* carry the discovery-path confidence
   const testsHit = new Map() // test id -> { depth, via }: tests are collected at every depth now, so "which tests should I run" is answerable; still tallied apart from code impact
   let frontier = [...seedSet]
 
@@ -94,7 +101,15 @@ const walk = (ix, id, dir, opts) => {
         // not breakage. Tests are tallied separately (directTests) and never expand the frontier.
         if (tn && tn.isTest) { const prev = testsHit.get(nb); if (!prev || d < prev.depth) testsHit.set(nb, { depth: d, via: cur }); continue }
 
-        seen.set(nb, { depth: d, from: cur })
+        // carry the discovery-path facts forward at O(1): the row is exact iff EVERY hop so far is exact, and
+        // type-only iff ANY hop is (a compile-only link gates runtime propagation). Same pair orientation as decorate.
+        const a = dir === 'dependedOnBy' ? nb : cur
+        const b = dir === 'dependedOnBy' ? cur : nb
+        const hopConf = ix.conf.get(a + '>' + b) || ix.conf.get(b + '>' + a) || 'inferred'
+        const hopTypeOnly = !!(ix.typeOnly.get(a + '>' + b) ?? ix.typeOnly.get(b + '>' + a))
+        const parentExact = seedSet.has(cur) ? true : seen.get(cur).chainExact
+        const parentTypeOnly = seedSet.has(cur) ? false : seen.get(cur).chainTypeOnly
+        seen.set(nb, { depth: d, from: cur, chainExact: parentExact && hopConf === 'exact', chainTypeOnly: parentTypeOnly || hopTypeOnly })
         next.push(nb)
       }
     }
@@ -103,24 +118,31 @@ const walk = (ix, id, dir, opts) => {
     if (!next.length) break
   }
 
-  // depth-1 nodes carry the real edge kind/confidence from the seed that reached them; deeper nodes are
-  // transitive/inferred by definition. `from` is recorded at discovery, so there is no per-node seed rescan.
-  const decorate = (nid, depth, from) => {
+  // depth-1 rows carry the real edge kind/confidence from the seed that reached them; deeper rows carry their
+  // DISCOVERY PATH's confidence — exact only when every hop is exact (an under-approximation: BFS records one
+  // shortest path, other paths may exist), and type-only when any hop is (a compile-only link gates runtime
+  // propagation). `from` is recorded at discovery, so there is no per-node seed rescan.
+  const decorate = (nid, info) => {
+    const from = info.from
     let kind = 'transitive'
-    let confidence = 'inferred'
+    let confidence = info.chainExact ? 'exact' : 'inferred'
+    let typeOnly = !!info.chainTypeOnly
 
-    if (depth === 1) {
+    if (info.depth === 1) {
       const a = dir === 'dependedOnBy' ? nid : from
       const b = dir === 'dependedOnBy' ? from : nid
       kind = edgeKindBetween(ix, a, b)
       confidence = ix.conf.get(a + '>' + b) || ix.conf.get(b + '>' + a) || 'inferred'
+      typeOnly = !!(ix.typeOnly.get(a + '>' + b) ?? ix.typeOnly.get(b + '>' + a))
     }
 
     const mutual = seedCycle !== undefined && ix.cycleOf.get(nid) === seedCycle
-    return { id: nid, depth, importance: importance(ix, nid), kind, confidence, mutual }
+    const row = { id: nid, depth: info.depth, importance: importance(ix, nid), kind, confidence, mutual, via: from }
+    if (typeOnly) row.typeOnly = true // omit when false — a 3MB self-graph must not grow false flags on every row
+    return row
   }
 
-  const all = [...seen.entries()].map(([nid, info]) => decorate(nid, info.depth, info.from))
+  const all = [...seen.entries()].map(([nid, info]) => decorate(nid, info))
   const direct = all.filter((x) => x.depth === 1).sort((a, b) => b.importance - a.importance)
   const transitive = all.filter((x) => x.depth > 1).sort((a, b) => a.depth - b.depth || b.importance - a.importance)
   const exactDirect = direct.filter((x) => x.confidence === 'exact').length
@@ -129,7 +151,7 @@ const walk = (ix, id, dir, opts) => {
     .map(([id, t]) => ({ id, depth: t.depth, via: t.via }))
     .sort((a, b) => a.depth - b.depth || (a.id < b.id ? -1 : 1))
 
-  return {
+  const result = {
     id,
     total: all.length,
     directCount: direct.length,
@@ -139,11 +161,20 @@ const walk = (ix, id, dir, opts) => {
     transitiveCount: transitive.length,
     exactDirectCount: exactDirect,
     inferredDirectCount: direct.length - exactDirect,
+    typeOnlyDirectCount: direct.filter((x) => x.typeOnly).length,
     maxDepth,
     direct: direct.slice(0, cap),
     transitive: transitive.slice(0, cap),
     truncated: direct.length > cap || transitive.length > cap,
   }
+  // trace exposes the walk's own bookkeeping so why() can rebuild an evidence chain from the SAME parent
+  // pointers that produced the answer; attached ONLY under trace so blast/deps --json output stays clean.
+  if (opts && opts.trace) {
+    result.seenMap = seen
+    result.testsMap = testsHit
+    result.seedSet = seedSet
+  }
+  return result
 }
 
 // who breaks if you change id (ancestors over the dependency graph)
@@ -151,6 +182,64 @@ export const blast = (ix, id, opts) => walk(ix, id, 'dependedOnBy', opts)
 
 // what id transitively needs (descendants)
 export const deps = (ix, id, opts) => walk(ix, id, 'dependsOn', opts)
+
+// The evidence chain behind ONE blast/deps answer: the discovery path walk() actually took to reach target,
+// rebuilt from its recorded `from` pointers (not a fresh search). Invariant: chain[i] depends on chain[i+1].
+export const why = (ix, seedId, targetId, opts) => {
+  const dir = opts && opts.dir === 'dependsOn' ? 'dependsOn' : 'dependedOnBy'
+  const maxDepth = opts && opts.maxDepth != null ? opts.maxDepth : 3
+  const w = walk(ix, seedId, dir, { maxDepth, cap: 0, trace: true })
+  const seenMap = w.seenMap
+  const testsMap = w.testsMap
+  const seedSet = w.seedSet
+
+  if (seedSet.has(targetId)) return { self: true } // target is inside the seed expansion — no chain to draw
+
+  let ids
+  if (seenMap.has(targetId)) {
+    ids = [targetId]
+  } else if (testsMap.has(targetId)) {
+    ids = [targetId, testsMap.get(targetId).via] // first hop is the tests edge; then follow the code path from via
+  } else {
+    return null // unreached within maxDepth
+  }
+
+  // follow `from` back to a seed member (inclusive); bounded defensively so a corrupt map cannot spin forever
+  let cur = ids[ids.length - 1]
+  for (let i = 0; i < maxDepth + 3 && !seedSet.has(cur); i++) {
+    const info = seenMap.get(cur)
+    if (!info) break
+    cur = info.from
+    ids.push(cur)
+  }
+
+  // assembled order is target-first…seed-last (correct for dependedOnBy); deps reverses so chain[i] depends on chain[i+1]
+  const chain = dir === 'dependsOn' ? [...ids].reverse() : ids
+
+  const hops = []
+  for (let i = 0; i < chain.length - 1; i++) {
+    const f = chain[i]
+    const t = chain[i + 1]
+    const hop = {
+      from: f,
+      to: t,
+      kind: ix.kind.get(f + '>' + t) || ix.kind.get(t + '>' + f) || 'unknown',
+      confidence: ix.conf.get(f + '>' + t) || ix.conf.get(t + '>' + f) || 'inferred',
+    }
+    if (ix.typeOnly.get(f + '>' + t) ?? ix.typeOnly.get(t + '>' + f)) hop.typeOnly = true
+    hops.push(hop)
+  }
+
+  return {
+    seed: seedId,
+    target: targetId,
+    chain,
+    hops,
+    chainConfidence: hops.every((h) => h.confidence === 'exact') ? 'exact' : 'inferred',
+    chainTypeOnly: hops.some((h) => h.typeOnly),
+    mutual: ix.cycleOf.get(seedId) !== undefined && ix.cycleOf.get(seedId) === ix.cycleOf.get(targetId),
+  }
+}
 
 // direct neighbourhood for the focus view: ring-1 dependents + ring-1 deps, ranked, capped, kind-tagged
 export const ego = (ix, id, opts) => {
@@ -218,6 +307,14 @@ export const evidencePath = (ix, from, to) => {
 // to count only 'none', hiding the larger 'file' tier.
 export const untested = (ix, filter) =>
   ix.graph.nodes.filter((n) => n.kind === 'function' && n.exported && n.testedHow !== 'symbol'
+    && (!filter || n.module === filter || n.file.startsWith(filter)))
+
+// Deletion candidates ONLY: exported symbols with zero in-edges of ANY kind (uses/calls/tests/wires).
+// A tests-in edge protects too — tested code is not safe-to-delete. The graph cannot see dynamic access,
+// same-file non-call references, or external consumers; surfacing those caveats is the caller's duty.
+export const dead = (ix, filter) =>
+  ix.graph.nodes.filter((n) => n.id.includes('#') && n.exported && !n.isTest
+    && !(ix.adj[n.id] && ix.adj[n.id].dependedOnBy.length)
     && (!filter || n.module === filter || n.file.startsWith(filter)))
 
 export const resolve = (ix, q) => {

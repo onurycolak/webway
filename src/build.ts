@@ -8,6 +8,7 @@ import { computeCycles } from './scc'
 import { writeViewerHtml } from './inline-viewer'
 import { resolveRoot } from './root'
 import { TOOL_DIR } from './runner'
+import { buildOutDir, GRAPH_JSON, WEBWAY_DIRNAME } from './paths'
 import { SCHEMA_VERSION, type NodeKind, type EdgeKind, type Confidence, type GNode, type GEdge, type Graph } from './schema'
 
 const ROOT = resolveRoot(process.argv[2])
@@ -18,10 +19,8 @@ if (!fs.existsSync(configPath)) {
 
 // TOOL_DIR (from runner: the package root, resolved from src/ under tsx or dist/ from a bundle) is where the
 // tool's own assets live (viewer/ template, src/ graph-core + extractor files for the continuity key). OUT_DIR
-// is where the generated webway.json/.html are WRITTEN;
-// defaults to <root>/.webway so artifacts live with the project they describe, overridable (WEBWAY_OUT) so
-// a test build can target a temp dir without clobbering the real graph.
-const OUT_DIR = process.env.WEBWAY_OUT ? path.resolve(process.env.WEBWAY_OUT) : path.join(ROOT, '.webway')
+// (where webway.json/.html are WRITTEN, WEBWAY_OUT-overridable for temp-dir test builds) is owned by paths.ts.
+const OUT_DIR = buildOutDir(ROOT)
 
 const configFile = ts.readConfigFile(configPath, ts.sys.readFile)
 const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, ROOT)
@@ -70,21 +69,30 @@ const hasExport = (node: ts.Node): boolean => {
 }
 
 const nodes = new Map<string, GNode>()
-const edgeSet = new Set<string>()
+const edgeMap = new Map<string, GEdge>()
 const edges: GEdge[] = []
 const declToId = new Map<ts.Node, string>()
 
 const fileTested = new Set<string>()
 const symbolTested = new Set<string>()
 
-const addEdge = (from: string, to: string, kind: EdgeKind, confidence: Confidence): void => {
+const addEdge = (from: string, to: string, kind: EdgeKind, confidence: Confidence, flags?: { typeOnly?: boolean; reexport?: boolean }): void => {
   if (from === to) return
 
   const key = from + '|' + to + '|' + kind
-  if (edgeSet.has(key)) return
+  const existing = edgeMap.get(key)
+  if (existing) {
+    // A value contribution clears type-only (over-approximating runtime is the safe direction); any star marks the pair.
+    if (!flags?.typeOnly) delete existing.typeOnly
+    if (flags?.reexport) existing.reexport = true
+    return
+  }
 
-  edgeSet.add(key)
-  edges.push({ from, to, kind, confidence })
+  const edge: GEdge = { from, to, kind, confidence }
+  if (flags?.typeOnly) edge.typeOnly = true
+  if (flags?.reexport) edge.reexport = true
+  edges.push(edge)
+  edgeMap.set(key, edge)
 }
 
 const sources = program.getSourceFiles().filter(isOurs)
@@ -129,6 +137,7 @@ const recordSymbolNode = (decl: ts.Node, name: string, kind: NodeKind, sf: ts.So
     dir: dirOf(relPath),
     module: moduleOf(relPath),
     line: lineOf(sf, decl),
+    endLine: sf.getLineAndCharacterOfPosition(decl.getEnd()).line + 1, // span end, for diff->symbol mapping
     exported,
     isTest: false,
     tested: false,
@@ -137,20 +146,58 @@ const recordSymbolNode = (decl: ts.Node, name: string, kind: NodeKind, sf: ts.So
   declToId.set(decl, id)
 }
 
-const collectImports = (sf: ts.SourceFile, relPath: string): void => {
+// One owner of import-statement interpretation: emits the file-level imports edge AND, per named specifier, a
+// file->symbol uses edge. Code files only (called in the non-test loop) — a test-file uses edge would share
+// its pair with the tests edge and indexGraph's exact-wins would silently relabel symbol-tests exact.
+const collectModuleEdges = (sf: ts.SourceFile, relPath: string): void => {
   ts.forEachChild(sf, (node) => {
     let spec: string | null = null
+    let stmtTypeOnly = false
+    let reexport = false
+    let importNamed: readonly ts.ImportSpecifier[] | null = null
+    let exportNamed: readonly ts.ExportSpecifier[] | null = null
 
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
       spec = node.moduleSpecifier.text
+      const bindings = node.importClause?.namedBindings
+      importNamed = bindings && ts.isNamedImports(bindings) ? bindings.elements : null
+      stmtTypeOnly = !!node.importClause?.isTypeOnly ||
+        (!node.importClause?.name && importNamed !== null && importNamed.length > 0 && importNamed.every((el) => el.isTypeOnly))
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       spec = node.moduleSpecifier.text
+      exportNamed = node.exportClause && ts.isNamedExports(node.exportClause) ? node.exportClause.elements : null
+      stmtTypeOnly = node.isTypeOnly || (exportNamed !== null && exportNamed.length > 0 && exportNamed.every((el) => el.isTypeOnly))
+      // export * from / export * as ns from republish the whole module — dead must see the chain; NAMED
+      // re-exports do not set it, their per-symbol uses edges are the precise protection.
+      reexport = !node.exportClause || ts.isNamespaceExport(node.exportClause)
     }
 
     if (!spec) return
 
     const target = resolveSpecifier(spec, sf.fileName)
-    if (target && nodes.has(target)) addEdge(relPath, target, 'imports', 'exact')
+    if (target && nodes.has(target)) addEdge(relPath, target, 'imports', 'exact', { typeOnly: stmtTypeOnly, reexport })
+
+    // 'uses' is EXACT because its claim is only "references by name" (static ES binding) — the confidence
+    // grades the claim, not the mechanism; the checker resolves through barrel aliases to the origin decl.
+    if (importNamed) {
+      for (const el of importNamed) {
+        const r = resolveImportedSymbol(el.name)
+        if (r) {
+          const sid = r.file + '#' + r.name
+          if (nodes.has(sid)) addEdge(relPath, sid, 'uses', 'exact', { typeOnly: stmtTypeOnly || !!el.isTypeOnly })
+        }
+      }
+    } else if (exportNamed) {
+      for (const el of exportNamed) {
+        const ref = el.propertyName ?? el.name // TS5 allows string-literal export names — skip those
+        if (!ts.isIdentifier(ref)) continue
+        const r = resolveImportedSymbol(ref)
+        if (r) {
+          const sid = r.file + '#' + r.name
+          if (nodes.has(sid)) addEdge(relPath, sid, 'uses', 'exact', { typeOnly: stmtTypeOnly || !!el.isTypeOnly })
+        }
+      }
+    }
   })
 }
 
@@ -238,12 +285,17 @@ const collectSymbols = (sf: ts.SourceFile): void => {
   })
 }
 
+// Two passes: uses edges resolve each specifier to file + '#' + name and check nodes.has(sid), so every
+// symbol node must exist before any module edge is collected.
+for (const sf of sources) {
+  if (isTestPath(rel(sf.fileName))) continue
+  collectSymbols(sf)
+}
+
 for (const sf of sources) {
   const relPath = rel(sf.fileName)
   if (isTestPath(relPath)) continue
-
-  collectImports(sf, relPath)
-  collectSymbols(sf)
+  collectModuleEdges(sf, relPath)
 }
 
 for (const sf of sources) {
@@ -266,27 +318,26 @@ for (const node of nodes.values()) {
   }
 }
 
-const calleeId = (callExpr: ts.CallExpression): string | null => {
-  let sym = checker.getSymbolAtLocation(callExpr.expression)
+// decl-keyed: the string id `file + '#' + name` collides an object-literal method with a same-file top-level
+// symbol of the same name -> false calls edge; declToId can only return recorded declarations.
+const calleeId = (expr: ts.CallExpression | ts.NewExpression): string | null => {
+  let sym = checker.getSymbolAtLocation(expr.expression)
   if (!sym) return null
 
   if (sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym)
 
-  const decl = sym.declarations?.[0]
-  if (!decl) return null
-
-  const declFile = decl.getSourceFile()
-  if (!isOursPath(declFile.fileName)) return null
-
-  const candidate = rel(declFile.fileName) + '#' + sym.getName()
-
-  return nodes.has(candidate) ? candidate : null
+  for (const d of sym.declarations ?? []) {
+    const hit = declToId.get(d)
+    if (hit) return hit
+  }
+  return null
 }
 
 const walkCalls = (node: ts.Node, ownerId: string | null): void => {
   const owner = declToId.get(node) ?? ownerId
 
-  if (ts.isCallExpression(node) && owner) {
+  // `new X()` is as real a dependency as `x()`; without it an instantiated-only class looks dead.
+  if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && owner) {
     const callee = calleeId(node)
     if (callee) addEdge(owner, callee, 'calls', 'inferred')
   }
@@ -314,7 +365,7 @@ const loadOptionalJson = (p: string, label: string): unknown => {
 
 // Hand-kept sidecars live in the analyzed repo (committable + PR-reviewable), not in the tool dir.
 const annPath = path.join(ROOT, 'webway.annotations.json')
-let orphanAnnotations: string[] = []
+const orphanAnnotations: string[] = []
 const ann = loadOptionalJson(annPath, 'webway.annotations.json') as Record<string, Record<string, unknown>> | null
 
 if (ann) {
@@ -377,6 +428,7 @@ const graph: Graph = {
     edgeCount: edges.length,
     edgeKinds: {
       imports: edges.filter((e) => e.kind === 'imports').length,
+      uses: edges.filter((e) => e.kind === 'uses').length,
       calls: edges.filter((e) => e.kind === 'calls').length,
       tests: edges.filter((e) => e.kind === 'tests').length,
       wires: edges.filter((e) => e.kind === 'wires').length,
@@ -392,7 +444,7 @@ const graph: Graph = {
     continuityKey: computeContinuityKey(ROOT, TOOL_DIR),
     continuityParts: computeContinuityParts(ROOT, TOOL_DIR),
     manifest: buildManifest(ROOT, [...fileRels, ...sidecars]),
-    note: 'Structural graph from the TypeScript compiler. imports + file-level test edges = exact; calls + symbol-precise test edges + wires = inferred. "tested" = a test imports the file (file) or exercises the named symbol (symbol); NOT coverage. untestedExportedFunctions = no symbol test (none + file-incidental); weaklyTestedExportedFunctions = the file-incidental subset. meta.cycles = non-trivial dependency cycles. meta.manifest + continuityKey drive the freshness gate.',
+    note: 'Structural graph from the TypeScript compiler. imports + uses + file-level test edges = exact; calls + symbol-precise test edges + wires = inferred. uses = a named import/re-export specifier resolved to its declaring symbol (file -> symbol). Edges may carry typeOnly (compile-time-only import: real breakage, no runtime impact) and reexport (star re-export republishes the target module). importance = distinct dependent CODE files (a file that both imports and calls one symbol counts once); tests excluded and surfaced separately. Symbol nodes carry line..endLine. "tested" = a test imports the file (file) or exercises the named symbol (symbol); NOT coverage. untestedExportedFunctions = no symbol test (none + file-incidental); weaklyTestedExportedFunctions = the file-incidental subset. meta.cycles = non-trivial dependency cycles. meta.manifest + continuityKey drive the freshness gate.',
   },
   nodes: nodeList,
   edges,
@@ -400,7 +452,7 @@ const graph: Graph = {
 }
 
 fs.mkdirSync(OUT_DIR, { recursive: true })
-const jsonPath = path.join(OUT_DIR, 'webway.json')
+const jsonPath = path.join(OUT_DIR, GRAPH_JSON)
 
 const writeAtomic = (p: string, data: string): void => {
   const tmp = p + '.' + process.pid + '.' + crypto.randomBytes(4).toString('hex') + '.tmp'
@@ -424,7 +476,7 @@ process.stdout.write(
     '  files/tests : ' + m.fileCount,
     '  symbols     : ' + m.symbolCount,
     '  nodes       : ' + m.nodeCount,
-    '  edges       : ' + m.edgeCount + ' (imports ' + (m.edgeKinds as unknown as Record<string, number>).imports + ', calls ' + (m.edgeKinds as unknown as Record<string, number>).calls + ', tests ' + (m.edgeKinds as unknown as Record<string, number>).tests + ', wires ' + (m.edgeKinds as unknown as Record<string, number>).wires + ')',
+    '  edges       : ' + m.edgeCount + ' (imports ' + (m.edgeKinds as unknown as Record<string, number>).imports + ', uses ' + (m.edgeKinds as unknown as Record<string, number>).uses + ', calls ' + (m.edgeKinds as unknown as Record<string, number>).calls + ', tests ' + (m.edgeKinds as unknown as Record<string, number>).tests + ', wires ' + (m.edgeKinds as unknown as Record<string, number>).wires + ')',
     '  untested fns: ' + m.untestedExportedFunctions + ' no symbol test (' + (m.untestedExportedFunctions - m.weaklyTestedExportedFunctions) + ' no test + ' + m.weaklyTestedExportedFunctions + ' file-incidental)',
     '  -> ' + jsonPath,
     '',
@@ -436,7 +488,7 @@ if (!process.env.WEBWAY_OUT) {
   const gi = path.join(ROOT, '.gitignore')
   if (fs.existsSync(gi)) {
     const lines = fs.readFileSync(gi, 'utf8').split('\n').map((l) => l.trim())
-    if (!lines.includes('.webway/') && !lines.includes('.webway')) {
+    if (!lines.includes(WEBWAY_DIRNAME + '/') && !lines.includes(WEBWAY_DIRNAME)) {
       process.stderr.write('hint: add ".webway/" to your .gitignore (webway init does this for you)\n')
     }
   }

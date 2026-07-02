@@ -40,7 +40,7 @@ Rather not `npm link`? `node <clone>/bin/webway.mjs <verb>` is the same thing.
 
 | verb | answers |
 |---|---|
-| `blast <id\|substr>` | who breaks if you change this: transitive dependents, ranked, hop-bounded, exact vs inferred split |
+| `blast <id\|substr>` | who breaks if you change this: transitive dependents, ranked, hop-bounded, exact vs inferred split (`--why <dep>` prints the evidence chain) |
 | `deps <id\|substr>` | what this transitively needs |
 | `tests <id\|substr>` | which test files exercise this, transitively — run these before/after changing it |
 | `impact [--staged\|--since <ref>]` | union blast of the diff (default: everything changed since the graph was built) + the tests to run |
@@ -49,6 +49,7 @@ Rather not `npm link`? `node <clone>/bin/webway.mjs <verb>` is the same thing.
 | `node <id\|substr>` | facts: file, line, tested, importance, degree |
 | `find <substr>` | list matching node ids |
 | `untested [module]` | exported functions with no symbol test, split none vs file-incidental |
+| `dead [module]` | exported symbols with zero known references — deletion candidates, heavily caveated |
 | `cycles` | dependency cycles (non-trivial SCCs; blast/deps among members is mutual) |
 | `stats` | graph summary |
 | `init` | build if needed + wire this repo: agent fragment into AGENTS.md/CLAUDE.md, `.webway/` into .gitignore |
@@ -57,7 +58,7 @@ Rather not `npm link`? `node <clone>/bin/webway.mjs <verb>` is the same thing.
 | `watch` | keep the graph warm in the background (debounced, single-flight rebuilds after edits settle) |
 | `install-hooks [root]` | git hooks that rebuild after branch switch / pull / rebase — use watch OR hooks, not both |
 
-Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`. Ids are `path/file.ts` (a file) or `path/file.ts#symbol` (a function/class/const); a substring resolves if unique, otherwise you get a pick-list.
+Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`; `blast`/`deps` also take `--why <id>` (the evidence chain for one dependent). Ids are `path/file.ts` (a file) or `path/file.ts#symbol` (a function/class/const); a substring resolves if unique, otherwise you get a pick-list.
 
 ## For AI agents
 
@@ -75,7 +76,7 @@ Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`. Ids are 
 
 `changed/added/deleted` are counts; `changedFiles` carries at most 10 names; `reason` is set on a continuity break.
 
-**Exit codes.** `0` answered; `1` usage or environment error (no tsconfig.json, no graph yet, git unavailable); `2` the id didn't resolve to exactly one node; `3` stale-graph refusal — the graph was built by different rules, rebuild first (`stats` and `open` are exempt, so a stale graph can still be inspected). On exit 3 nothing is written to stdout, even with `--json`.
+**Exit codes.** `0` answered; `1` usage or environment error (no tsconfig.json, no graph yet, git unavailable); `2` the id didn't resolve to exactly one node, or a `--why` target wasn't reached from the seed (or is part of the seed itself); `3` stale-graph refusal — the graph was built by different rules, rebuild first (`stats` and `open` are exempt, so a stale graph can still be inspected). On exit 3 nothing is written to stdout, even with `--json`.
 
 **Programmatic surface.** `import { SCHEMA_VERSION } from 'webway/schema'` for the graph contract (types + version), `'webway/graph-core'` for the traversal engine — the same code the CLI answers with.
 
@@ -83,11 +84,39 @@ Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`. Ids are 
 
 ## How it stays honest
 
-- **Exact vs inferred.** `imports` and file-level `tests` edges come from module resolution: exact. `calls`, symbol-level `tests`, and hand-declared `wires` come from type-checker symbol resolution: inferred — a static call graph is necessarily incomplete (Rice's theorem), so these read as "possible", never as a certain "safe". Every answer carries the split.
+- **Exact vs inferred.** `imports`, `uses`, and file-level `tests` edges come from module resolution: exact. `calls`, symbol-level `tests`, and hand-declared `wires` come from type-checker symbol resolution: inferred — a static call graph is necessarily incomplete (Rice's theorem), so these read as "possible", never as a certain "safe". A `uses` edge is a named import or named re-export specifier, resolved through any barrel aliases to the declaring symbol — file → symbol; it is exact because the claim is "references by name" (static binding), not "exercises". Test files never emit `uses` edges: a test → symbol `uses` edge would share a pair with that symbol's `tests` edge, and exact-wins would silently relabel the symbol-test exact. Every answer carries the split, and a transitive row is exact only when **every** hop on its discovery path is exact — an under-approximation, since one shortest path is recorded and other paths may exist.
+- **Type-only edges.** An edge carries `typeOnly` when the import or use is compile-time-only (`import type`, or specifiers used only in type position). A type-only dependent still breaks at compile time, so it stays in blast and counts toward importance — compile-time breakage is breakage. `blast` tags those rows `[type-only]` and counts them separately; a transitive row is type-only when any hop on its discovery path is.
 - **Tested tiers.** `symbol` — a test references the function by name. `file` — a test imports the file but never that symbol: incidental, not real coverage. `none` — no test touches the file. `untested` reports the last two separately instead of one flattering number.
-- **Code vs test fan-in.** `importance` = code fan-in, with test edges excluded; tests are tallied beside it (`+N tests`). Coverage stays visible but never inflates rank.
-- **The freshness gate, fail-closed, culprit named.** Every query recomputes the continuity key — a hash of the extractor sources, your `tsconfig.json` + `package.json`, the TypeScript version, and the schema version. A mismatch means the graph was built by different rules: refuse (exit 3) and name the culprit (e.g. `package.json changed (dependency bump?)`). Then it stat-sweeps every file the graph was built from, re-hashing only the ones whose mtime/size moved (the git-blob sha is the arbiter), and reports drift as a `LAGS` banner naming the files. The whole check is sub-second; reads never block on a rebuild.
+- **Code vs test fan-in.** `importance` = distinct dependent **code files** (a file that both imports and calls one symbol counts once); test dependents are excluded and surfaced separately (`+N tests`). Coverage stays visible but never inflates rank. The schema-7 rebuild changed this unit, so importance numbers from an older graph are not comparable to new ones — the freshness gate enforces the rebuild (exit 3 on an incompatible graph).
+- **The freshness gate, fail-closed, culprit named.** Every query recomputes the continuity key — a hash of the extractor sources, your `tsconfig.json` + `package.json`, the TypeScript version, and the schema version. A mismatch means the graph was built by different rules: refuse (exit 3) and name the culprit (e.g. `package.json resolution fields changed (deps/exports/imports/type)`). `package.json` now folds only its resolution surface — `dependencies`/`exports`/`imports`/`type`/`overrides`/… — so a `version` or `scripts` edit no longer hard-refuses every query; `tsconfig.json` still folds whole-bytes, because it owns the analysed file set. Then it stat-sweeps every file the graph was built from, re-hashing only the ones whose mtime/size moved (the git-blob sha is the arbiter), and reports drift as a `LAGS` banner naming the files. The whole check is sub-second; reads never block on a rebuild.
 - **Snapshot + gate, not rebuild-per-edit.** Blast depends on call edges, and refreshing those is the type-checker pass — a full build measured ~10s on a 3,300-node repo. Rebuilding per save would pay that per edit; patching only imports would leave blast half-fresh while looking current. So: an accurate snapshot, an honest gate, deliberate rebuilds — `reconcile`, or keep it warm with `watch` or the git hooks (one or the other; both would double-build).
+
+## Auditing an answer — `--why`
+
+`blast <seed> --why <dependent>` (and `deps <seed> --why <dependency>`) prints the evidence chain the answer rests on, so a surprising row is auditable instead of asserted: each hop's kind and confidence, the overall chain confidence, and a `[cycle]` marker when seed and target share a dependency cycle. The chain is the path the traversal actually used to reach that row — one shortest path, not a fresh search.
+
+```sh
+$ webway blast src/core.ts --why src/app.ts
+WHY  src/app.ts  breaks when  src/core.ts  changes   [chain: exact]
+  src/app.ts
+    --imports (exact)-->  src/consumer.ts
+    --imports (exact)-->  src/core.ts
+```
+
+The chain is exact only when every hop is exact; a single inferred hop (a `calls` edge, say) makes the whole chain inferred, and `[type-only]` on a hop marks a compile-time-only link.
+
+## Dead exports — `dead`
+
+`webway dead [module]` lists exported symbols with **zero** known references of any kind — no `uses`, `calls`, `tests`, or `wires` edge points at them — the deletion candidates. Two exclusions keep it honest: symbols in a `package.json` entrypoint file, and symbols in a file star-re-exported (`export * from`) from an entrypoint, are externally visible, so they are listed separately rather than as candidates.
+
+The caveats are the product, not fine print — a `dead` result is only ever "no reference the graph can see", never proof of safety:
+
+- static view only: dynamic/string access, reflection, and consumers outside this tsconfig project are invisible (Rice)
+- same-file references that are not calls, and namespace-object member references that are not calls, produce no edges
+- a dead export may still leave an unused import line to remove
+- verify with tsc + tests before deleting
+
+`--json` carries the same candidates, the excluded lists, and these caveats verbatim.
 
 ## Files
 

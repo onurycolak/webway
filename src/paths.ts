@@ -1,0 +1,15 @@
+import * as path from 'node:path'
+
+// THE single owner of WHERE webway's per-project artifacts live, mirroring root.ts (which project) and
+// runner.ts (how to run). Reader/writer asymmetry: the WRITER (buildOutDir) honors WEBWAY_OUT so a test build
+// can target a temp dir without clobbering the real graph; READERS never honor it — they must target the
+// project's real state, or the freshness gate would gate the wrong tree.
+// Deliberately NOT in continuity's EXTRACTOR_FILES: layout shapes where files are WRITTEN, never graph content
+// (same rationale that excludes inline-viewer, src/continuity.ts:12-14).
+export const WEBWAY_DIRNAME = '.webway'
+export const GRAPH_JSON = 'webway.json'
+export const GRAPH_HTML = 'webway.html'
+export const webwayDir = (root: string): string => path.join(root, WEBWAY_DIRNAME)
+export const graphJsonPath = (root: string): string => path.join(webwayDir(root), GRAPH_JSON)
+export const graphHtmlPath = (root: string): string => path.join(webwayDir(root), GRAPH_HTML)
+export const buildOutDir = (root: string): string => process.env.WEBWAY_OUT ? path.resolve(process.env.WEBWAY_OUT) : webwayDir(root)

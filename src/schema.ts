@@ -5,10 +5,11 @@
 
 // Bump when the graph shape or extraction semantics change in a way old graphs can't be trusted under.
 // 5->6: meta.cycles (Tarjan SCCs) + weaklyTestedExportedFunctions; importance = code fan-in (test edges excluded).
-export const SCHEMA_VERSION = 6
+// 6->7: exact file->symbol 'uses' edges (named import/re-export specifiers), GEdge.typeOnly + GEdge.reexport, GNode.endLine (symbols), NewExpression calls, importance = distinct dependent code files.
+export const SCHEMA_VERSION = 7
 
 export type NodeKind = 'file' | 'function' | 'class' | 'const' | 'test'
-export type EdgeKind = 'imports' | 'calls' | 'tests' | 'wires'
+export type EdgeKind = 'imports' | 'uses' | 'calls' | 'tests' | 'wires'
 export type Confidence = 'exact' | 'inferred'
 export type TestedHow = 'symbol' | 'file' | 'none'
 
@@ -20,6 +21,7 @@ export interface GNode {
   dir: string
   module: string
   line: number
+  endLine?: number // symbol declaration span end, groundwork for diff->symbol mapping; absent on file nodes
   exported: boolean
   isTest: boolean
   tested: boolean
@@ -32,6 +34,9 @@ export interface GEdge {
   to: string
   kind: EdgeKind
   confidence: Confidence
+  // typeOnly/reexport emitted only when true — a 3MB self-graph must not grow false flags on every edge.
+  typeOnly?: true
+  reexport?: true
 }
 
 export interface Graph {

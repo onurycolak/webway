@@ -1,0 +1,6 @@
+{
+  "name": "webway-fixture",
+  "private": true,
+  "main": "src/news.ts",
+  "exports": { ".": "./src/entrypoint.ts" }
+}

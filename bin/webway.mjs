@@ -25,6 +25,7 @@ const HELP = `webway — honest blast-radius for a TypeScript codebase
   webway node <id|substr>      facts: file, line, tested, importance, degree
   webway find <substr>         list matching node ids
   webway untested [module]     exported functions with no symbol test
+  webway dead [module]         exported symbols with no known references — deletion candidates (caveated)
   webway cycles                dependency cycles (non-trivial SCCs)
   webway stats                 graph summary
   webway init                  build + wire this repo (agent fragment into AGENTS.md/CLAUDE.md, .gitignore)
@@ -34,7 +35,7 @@ const HELP = `webway — honest blast-radius for a TypeScript codebase
   webway open                  open the treemap viewer (from this project's .webway/)
   webway test                  run the fixture regression suite
 
-Flags for the query verbs: [--depth N] [--cap N] [--json].`
+Flags for the query verbs: [--depth N] [--cap N] [--json]; blast/deps: [--why <id>].`
 
 if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
   process.stdout.write(HELP + '\n')

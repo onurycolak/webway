@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { diffManifest, isIgnoredSource, SOURCE_EXTS, type Manifest } from './manifest'
 import { resolveRoot } from './root'
 import { scriptCommand } from './runner'
+import { graphJsonPath } from './paths'
 
 // Optional keep-warm watcher: rebuild the graph in the background a beat after source edits SETTLE, so the
 // AI never has to think about `reconcile`. It is deliberately NON-load-bearing — the query-time freshness
@@ -22,7 +23,7 @@ import { scriptCommand } from './runner'
 // double-build on every git operation.
 
 const ROOT = resolveRoot(process.argv[2])
-const graphPath = path.join(ROOT, '.webway', 'webway.json')
+const graphPath = graphJsonPath(ROOT)
 const buildCmd = scriptCommand('build') // resolved once — dist/build.js under node, else the .ts under our own tsx
 
 // A graph built for another tree is not ours to keep warm — refuse rather than watch the wrong project.

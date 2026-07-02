@@ -2,6 +2,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as crypto from 'node:crypto'
 import { type Graph } from './schema'
+import { GRAPH_HTML } from './paths'
 
 // Duplicated atomic write (tmp + rename); webway.json's own copy lives in build.ts. A 5-line helper this small
 // is cheaper duplicated than pulled into a shared micro-module.
@@ -11,6 +12,9 @@ const writeAtomic = (p: string, data: string): void => {
   fs.renameSync(tmp, p)
 }
 
+// statement-leading strip only, so a comment or string containing 'export ' survives verbatim (all graph-core exports are column-0)
+export const stripModuleExports = (text: string): string => text.split('\n').map((l) => l.startsWith('export ') ? l.slice(7) : l).join('\n')
+
 // Packages the self-contained offline viewer: inline graph-core (the shared traversal brain) + the graph data
 // into the HTML template, then atomically write webway.html. A missing template is a no-op (not fatal).
 export const writeViewerHtml = (graph: Graph, toolDir: string, outDir: string): void => {
@@ -19,7 +23,7 @@ export const writeViewerHtml = (graph: Graph, toolDir: string, outDir: string): 
 
   const corePath = path.join(toolDir, 'src', 'graph-core.mjs')
   const core = fs.existsSync(corePath)
-    ? fs.readFileSync(corePath, 'utf8').split('export ').join('').split('</script').join('<\\/script')
+    ? stripModuleExports(fs.readFileSync(corePath, 'utf8')).split('</script').join('<\\/script')
     : ''
   // Neutralize EVERY `<` in the graph JSON to its `<` escape so no file path can break out of the data
   // island — the HTML parser closes `</script>` case-insensitively, so a lowercase-only escape let `</SCRIPT>`
@@ -32,5 +36,5 @@ export const writeViewerHtml = (graph: Graph, toolDir: string, outDir: string): 
     .replace('/*__GRAPH_CORE__*/', () => core)
     .replace('/*__GRAPH_DATA__*/', () => data)
 
-  writeAtomic(path.join(outDir, 'webway.html'), html)
+  writeAtomic(path.join(outDir, GRAPH_HTML), html)
 }

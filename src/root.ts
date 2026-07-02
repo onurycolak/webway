@@ -6,8 +6,9 @@ import * as path from 'node:path'
 //   2. $WEBWAY_ROOT — for scripts/CI;
 //   3. walk up from the current directory to the nearest tsconfig.json — so running webway from inside a
 //      project just works, with no sibling-path assumption (this is what makes it location-independent).
-// Throws a clear error rather than guessing if none of these resolve. The query side does NOT call this —
-// it reads the root the graph was actually built against (meta.root), so a read can never gate the wrong tree.
+// Throws a clear error rather than guessing if none of these resolve. Query calls this only to LOCATE .webway/
+// from cwd; once a graph exists, freshness + reconcile target the root it was built against (meta.root), so a
+// read can never gate the wrong tree.
 export const resolveRoot = (explicit?: string): string => {
   if (explicit) return path.resolve(explicit)
   if (process.env.WEBWAY_ROOT) return path.resolve(process.env.WEBWAY_ROOT)

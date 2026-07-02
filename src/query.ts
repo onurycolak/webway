@@ -6,11 +6,12 @@ import { checkFreshness, freshnessBanner, type FreshnessReport } from './freshne
 import { SOURCE_EXTS, isIgnoredSource } from './manifest'
 import { resolveRoot } from './root'
 import { runInit } from './init'
+import { graphHtmlPath, graphJsonPath } from './paths'
 import { TOOL_DIR, scriptCommand } from './runner'
 
 // The graph lives with the project it describes (<root>/.webway); QROOT is that root resolved from cwd.
 const QROOT = ((): string | null => { try { return resolveRoot() } catch { return null } })()
-const graphPath = QROOT ? path.join(QROOT, '.webway', 'webway.json') : ''
+const graphPath = QROOT ? graphJsonPath(QROOT) : ''
 const buildHint = 'webway build   (or: npx tsx ' + path.join(TOOL_DIR, 'src', 'build.ts') + ' <projectRoot>)'
 
 const [, , cmd, ...rest] = process.argv
@@ -75,7 +76,13 @@ if (sinceI >= 0 && !sinceRef) {
   process.stderr.write('impact --since needs a git ref\n')
   process.exit(1)
 }
-const positionals = rest.filter((a, i) => !a.startsWith('--') && rest[i - 1] !== '--depth' && rest[i - 1] !== '--cap' && rest[i - 1] !== '--since')
+const whyI = rest.indexOf('--why')
+const whyTarget = whyI >= 0 ? rest[whyI + 1] : null
+if (whyI >= 0 && (!whyTarget || whyTarget.startsWith('--'))) { // a flag is never a target — catch `--why --json`
+  process.stderr.write('blast --why needs a node id (a listed dependent)\n')
+  process.exit(1)
+}
+const positionals = rest.filter((a, i) => !a.startsWith('--') && rest[i - 1] !== '--depth' && rest[i - 1] !== '--cap' && rest[i - 1] !== '--since' && rest[i - 1] !== '--why')
 
 let FR: FreshnessReport | null = null // hoisted: `impact` reads the gate's diff set + every --json answer carries the freshness envelope
 
@@ -104,12 +111,37 @@ const resolveOne = (q: string): string | null => {
   return null
 }
 
-const printRing = (label: string, rows: Array<{ id: string; importance: number; kind: string; depth?: number; mutual?: boolean }>, full: number): void => {
+const printRing = (label: string, rows: Array<{ id: string; importance: number; kind: string; depth?: number; mutual?: boolean; typeOnly?: boolean }>, full: number): void => {
   out(label + ': ' + full + (rows.length < full ? ' (top ' + rows.length + ')' : ''))
-  for (const r of rows) out('  ' + String(r.importance).padStart(4) + '  ' + (r.depth ? 'd' + r.depth + ' ' : '') + r.kind.padEnd(9) + ' ' + r.id + (r.mutual ? '  [cycle]' : ''))
+  for (const r of rows) out('  ' + String(r.importance).padStart(4) + '  ' + (r.depth ? 'd' + r.depth + ' ' : '') + r.kind.padEnd(9) + ' ' + r.id + (r.mutual ? '  [cycle]' : '') + (r.typeOnly ? '  [type-only]' : ''))
+}
+
+// core.why (plain JS) returns this receipt, { self: true }, or null; typed here so the CLI stays checked.
+type WhyReceipt = { self?: boolean; chain: string[]; hops: Array<{ kind: string; confidence: string; typeOnly?: boolean; to: string }>; chainConfidence: string; chainTypeOnly: boolean; mutual: boolean }
+
+// The evidence chain behind one blast/deps row: which hops, at what confidence, justify "target breaks / is needed".
+const whyCmd = (seed: string, target: string, forward: boolean): void => {
+  const r = core.why(ix, seed, target, { maxDepth: depth, dir: forward ? 'dependsOn' : 'dependedOnBy' }) as WhyReceipt | null
+  if (r === null) {
+    process.stderr.write(target + ' is not reached from ' + seed + ' within ' + depth + ' hops — try --depth\n')
+    process.exit(2)
+  }
+  if (r.self) {
+    process.stderr.write(target + ' is part of the queried seed — blast lists its dependents instead\n')
+    process.exit(2)
+  }
+  if (json) return emit(r)
+
+  const chainTag = '[chain: ' + r.chainConfidence + (r.chainTypeOnly ? ', type-only' : '') + ']' + (r.mutual ? '  [cycle]' : '')
+  out(forward
+    ? 'WHY  ' + seed + '  needs  ' + target + '   ' + chainTag
+    : 'WHY  ' + target + '  breaks when  ' + seed + '  changes   ' + chainTag)
+  out('  ' + r.chain[0])
+  for (const hop of r.hops) out('    --' + hop.kind + ' (' + hop.confidence + ')' + (hop.typeOnly ? ' [type-only]' : '') + '-->  ' + hop.to)
 }
 
 const blastLike = (id: string, forward: boolean): void => {
+  if (whyTarget) { const wt = resolveOne(whyTarget); if (!wt) process.exit(2); return whyCmd(id, wt, forward) }
   const r = forward ? core.deps(ix, id, { maxDepth: depth, cap }) : core.blast(ix, id, { maxDepth: depth, cap })
   if (json) return emit(r)
 
@@ -117,10 +149,10 @@ const blastLike = (id: string, forward: boolean): void => {
   const head = forward ? 'needs' : 'breaks-if-changed'
   const tests = r.testDirectCount ? '; +' + r.testDirectCount + (forward ? ' test files' : ' tests exercise it') : ''
   out(verb + '  ' + id + '  (importance ' + imp(id) + ')') // tests reported once on the next line (testDirectCount, the seed-union); the file-level testFanIn card would differ for barrel re-exports
-  out(head + ': ' + r.directCount + ' direct code (' + r.exactDirectCount + ' exact, ' + r.inferredDirectCount + ' inferred), ' + r.transitiveCount + ' within ' + r.maxDepth + ' hops' + tests)
+  out(head + ': ' + r.directCount + ' direct code (' + r.exactDirectCount + ' exact, ' + r.inferredDirectCount + ' inferred' + (r.typeOnlyDirectCount ? ', ' + r.typeOnlyDirectCount + ' type-only' : '') + '), ' + r.transitiveCount + ' within ' + r.maxDepth + ' hops' + tests)
   printRing('DIRECT', r.direct, r.directCount)
   if (r.transitive.length) printRing('TRANSITIVE', r.transitive, r.transitiveCount)
-  out('(exact = import / file-test edge; inferred = call / symbol-test / wire edge, treat as possible not certain. counts are CODE only; tests tallied separately)')
+  out('(exact = import / uses / file-test edge; inferred = call / symbol-test / wire edge, treat as possible not certain. [type-only] = compile-time-only. transitive rows are exact only when every hop on their discovery path is exact. counts are CODE only; tests tallied separately)')
 }
 
 const testsCmd = (id: string): void => {
@@ -169,6 +201,94 @@ const untestedCmd = (filter: string): void => {
   for (const n of fileOnly) out('  ' + n.id)
 }
 
+// Deletion candidates: exported symbols the graph sees zero references to. Entrypoints (package.json main/
+// module/browser/bin/exports) and the star-re-export chains reachable from them are read at QUERY time and
+// excluded — exclusion is the safe direction for deletion advice, so over-inclusion across fields is deliberate.
+type DeadNode = { id: string; kind: string; file: string; line: number; testedHow: string }
+const deadCmd = (filter: string): void => {
+  let pkgRead = false
+  let entryStrings: string[] = []
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')) as Record<string, unknown>
+    pkgRead = true
+    const collect: string[] = []
+    const pushStr = (v: unknown): void => { if (typeof v === 'string') collect.push(v) }
+    pushStr(pkg.main)
+    pushStr(pkg.module)
+    pushStr(pkg.browser) // browser may be an object map — only its string form is an entrypoint
+    if (typeof pkg.bin === 'string') collect.push(pkg.bin)
+    else if (pkg.bin && typeof pkg.bin === 'object') for (const v of Object.values(pkg.bin)) pushStr(v)
+    // exports is an arbitrarily nested conditions/subpath map down to string targets — typeof recursion, no regex
+    const walkExports = (v: unknown): void => {
+      if (typeof v === 'string') collect.push(v)
+      else if (Array.isArray(v)) for (const item of v) walkExports(item)
+      else if (v && typeof v === 'object') for (const val of Object.values(v)) walkExports(val)
+    }
+    walkExports(pkg.exports)
+    entryStrings = collect
+  } catch { /* absent or unparseable — no entrypoints excluded; caveat below states nothing was excluded */ }
+
+  const norm = (s: string): string => s.startsWith('./') ? s.slice(2) : s
+  const entryFiles = new Set<string>()
+  const unresolved = new Set<string>()
+  for (const s of entryStrings.map(norm)) {
+    const bucket = ix.byId.has(s) ? entryFiles : unresolved
+    bucket.add(s)
+  }
+  const unresolvedEntryPoints = [...unresolved].sort() // typically dist/ build outputs the graph never saw
+
+  const starAdj = new Map<string, string[]>()
+  for (const e of ix.graph.edges) {
+    if (e.kind === 'imports' && e.reexport) { const l = starAdj.get(e.from) || []; l.push(e.to); starAdj.set(e.from, l) }
+  }
+  const starReach = new Set<string>()
+  const seenStar = new Set<string>(entryFiles) // entry files are surfaced as entrypointExcluded, never as star-reachable
+  const q = [...entryFiles]
+  for (let i = 0; i < q.length; i++) {
+    for (const to of (starAdj.get(q[i]!) || [])) {
+      if (!seenStar.has(to)) { seenStar.add(to); starReach.add(to); q.push(to) }
+    }
+  }
+
+  const entrypointExcluded: DeadNode[] = []
+  const reexportExcluded: DeadNode[] = []
+  const candidates: DeadNode[] = []
+  for (const n of core.dead(ix, filter) as DeadNode[]) {
+    const bucket = entryFiles.has(n.file) ? entrypointExcluded : starReach.has(n.file) ? reexportExcluded : candidates
+    bucket.push(n)
+  }
+  const byFileLine = (a: DeadNode, b: DeadNode): number => a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line
+  candidates.sort(byFileLine); entrypointExcluded.sort(byFileLine); reexportExcluded.sort(byFileLine)
+
+  // ALWAYS non-empty: a dead result is only ever "no reference the graph can see", never proof of safety.
+  const caveats = [
+    'static view only: dynamic/string access, reflection, and consumers outside this tsconfig project are invisible (Rice)',
+    'same-file references that are not calls, and namespace-object member references that are not calls, produce no edges',
+    'a dead export may still leave an unused import line to remove',
+    'verify with tsc + tests before deleting',
+  ]
+  if (unresolvedEntryPoints.length) caveats.push('unresolved package.json entrypoints (map outside the graph, likely build output): ' + unresolvedEntryPoints.join(', '))
+  if (!pkgRead || !entryStrings.length) caveats.push('no package.json entrypoints resolved — nothing excluded as externally visible')
+
+  if (json) return emit({
+    candidates: candidates.map((n) => ({ id: n.id, kind: n.kind, file: n.file, line: n.line, testedHow: n.testedHow })),
+    entrypointExcluded: entrypointExcluded.map((n) => n.id),
+    reexportExcluded: reexportExcluded.map((n) => n.id),
+    unresolvedEntryPoints,
+    caveats,
+  })
+
+  out('DEAD exports — deletion candidates (verify before deleting): ' + candidates.length + (filter ? '  in ' + filter : ''))
+  for (const n of candidates) out('  L' + String(n.line).padStart(4) + '  ' + n.kind.padEnd(9) + n.id + '   testedHow ' + n.testedHow)
+  if (entrypointExcluded.length || reexportExcluded.length) {
+    out('EXCLUDED (externally visible): ' + entrypointExcluded.length + ' entrypoint, ' + reexportExcluded.length + ' star-re-exported')
+    for (const n of entrypointExcluded) out('  ' + n.id + ' (entrypoint)')
+    for (const n of reexportExcluded) out('  ' + n.id + ' (star-re-exported)')
+  }
+  out('cannot see:')
+  for (const c of caveats) out('  ' + c)
+}
+
 const cyclesCmd = (): void => {
   const cycles = ((ix.graph.meta && ix.graph.meta.cycles) || []) as string[][]
   if (json) return emit(cycles)
@@ -203,7 +323,7 @@ const usage = (): void =>
     [
       'webway — honest blast-radius for a TypeScript codebase. Usage: webway <cmd> <arg> [--depth N] [--cap N] [--json]',
       '',
-      '  blast <id|substr>        who breaks if you change this (ranked, hop-bounded, exact vs inferred)',
+      '  blast <id|substr>        who breaks if you change this (ranked, hop-bounded, exact vs inferred) (--why <dep> = evidence chain)',
       '  tests <id|substr>        which test files exercise this, transitively (run these before/after changing it)',
       '  impact [--staged|--since <ref>]  union blast of the diff (default: everything changed since the graph was built) + tests to run',
       '  deps <id|substr>         what this needs (ranked, hop-bounded)',
@@ -212,13 +332,14 @@ const usage = (): void =>
       '  node <id|substr>         facts: file, line, tested, importance, degree',
       '  find <substr>            list matching node ids',
       '  untested [module]        exported functions with no symbol test (split: none vs file-only-incidental)',
+      '  dead [module]            exported symbols nothing imports, calls, or tests — deletion candidates (caveated)',
       '  cycles                   dependency cycles (non-trivial SCCs; blast/deps among members is mutual)',
       '  stats                    graph summary',
       '  init                     build + wire this repo (agent fragment into AGENTS.md/CLAUDE.md, .gitignore)',
       '  open                     open the treemap viewer (from this project\'s .webway/)',
       '  reconcile                full rebuild (refresh call edges + manifest)',
       '',
-      'ids: "path/file.ts" (file) or "path/file.ts#symbol" (function). Default depth 3, cap 15.',
+      'ids: "path/file.ts" (file) or "path/file.ts#symbol" (function). Default depth 3, cap 15. blast/deps take --why <id>.',
     ].join('\n'),
   )
 
@@ -281,7 +402,10 @@ switch (cmd) {
     try {
       raw = sinceRef ? gitList(['diff', '--name-only', '-z', sinceRef]) : staged ? gitList(['diff', '--name-only', '-z', '--cached']) : [...FR!.changed, ...FR!.added, ...FR!.deleted]
     } catch {
-      process.stderr.write('git unavailable or not a repository — default (no-flag) impact works without git\n')
+      const gitOk = (args: string[]): boolean => { try { execFileSync('git', args, { cwd: ROOT, stdio: 'pipe' }); return true } catch { return false } }
+      if (!gitOk(['rev-parse', '--is-inside-work-tree'])) process.stderr.write('git unavailable or not a repository — default (no-flag) impact works without git\n')
+      else if (sinceRef && !gitOk(['rev-parse', '--verify', '--quiet', sinceRef])) process.stderr.write('unknown git ref: ' + sinceRef + '\n')
+      else process.stderr.write('git diff failed\n')
       process.exit(1)
     }
 
@@ -327,6 +451,7 @@ switch (cmd) {
   case 'node': needId(nodeCmd); break
   case 'find': findCmd(positionals.join(' ')); break
   case 'untested': untestedCmd(positionals[0] ?? ''); break
+  case 'dead': deadCmd(positionals[0] ?? ''); break
   case 'cycles': cyclesCmd(); break
   case 'stats': {
     const m = ix.graph.meta || {}
@@ -351,7 +476,7 @@ switch (cmd) {
 
     const ek = (curated.edgeKinds || {}) as Record<string, number>
     for (const [k, v] of Object.entries(curated)) {
-      const val = k === 'edgeKinds' ? 'imports ' + (ek.imports || 0) + ', calls ' + (ek.calls || 0) + ', tests ' + (ek.tests || 0) + ', wires ' + (ek.wires || 0) : String(v)
+      const val = k === 'edgeKinds' ? 'imports ' + (ek.imports || 0) + ', uses ' + (ek.uses || 0) + ', calls ' + (ek.calls || 0) + ', tests ' + (ek.tests || 0) + ', wires ' + (ek.wires || 0) : String(v)
       // padEnd(26) aligns the common keys; the trailing space guarantees ≥1 gap for the longest keys
       // (weaklyTestedExportedFunctions, 29 chars) that overflow the pad and would otherwise fuse with the value.
       out('  ' + k.padEnd(26) + ' ' + val)
@@ -359,7 +484,7 @@ switch (cmd) {
     break
   }
   case 'open': {
-    const html = path.join(path.dirname(graphPath), 'webway.html')
+    const html = graphHtmlPath(QROOT)
     if (!fs.existsSync(html)) {
       process.stderr.write('no webway.html yet — run: webway build\n')
       process.exit(1)

@@ -20,7 +20,7 @@ const continuityReason = (old: ContinuityParts | undefined, root: string, toolDi
 
   const now = computeContinuityParts(root, toolDir)
   const labels: Array<[keyof ContinuityParts, string]> = [
-    ['packageJson', 'package.json changed (dependency bump?)'],
+    ['packageJson', 'package.json resolution fields changed (deps/exports/imports/type)'],
     ['tsconfig', 'tsconfig.json changed'],
     ['extractor', 'the webway extractor was updated'],
     ['ts', 'the TypeScript version changed'],

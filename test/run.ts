@@ -10,7 +10,7 @@ import * as os from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { checkFreshness } from '../src/freshness'
 import { isIgnoredSource } from '../src/manifest'
-import { writeViewerHtml } from '../src/inline-viewer'
+import { writeViewerHtml, stripModuleExports } from '../src/inline-viewer'
 import { computeCycles } from '../src/scc'
 import * as core from '../src/graph-core.mjs'
 
@@ -76,10 +76,10 @@ check('orphanFn = none (no test touches the file)', () => eq(node('src/orphan.ts
 check('useCore = none (consumer.ts untested)', () => eq(node('src/consumer.ts#useCore').testedHow, 'none', 'useCore testedHow'))
 
 process.stdout.write('\nuntested split:\n')
-check('untested = 4 functions (no symbol test), split none=3 / file=1', () => {
+check('untested = 9 functions (no symbol test), split none=8 / file=1', () => {
   const u = core.untested(ix, '') as Array<{ id: string; testedHow: string }>
-  eq(u.length, 4, 'untested count')
-  eq(u.filter((n) => n.testedHow === 'none').length, 3, 'none tier')
+  eq(u.length, 9, 'untested count')
+  eq(u.filter((n) => n.testedHow === 'none').length, 8, 'none tier')
   eq(u.filter((n) => n.testedHow === 'file').length, 1, 'file tier')
   ok(!u.some((n) => n.id === 'src/core.ts#coreFn'), 'symbol-tested coreFn must NOT be listed untested')
 })
@@ -97,6 +97,10 @@ check('cycles: exactly one SCC of size 2 = {loop-a, loop-b}', () => {
 check('importance = CODE fan-in: core.ts is 1 code + 1 test (test excluded from importance)', () => {
   eq(core.importance(ix, 'src/core.ts'), 1, 'code fan-in')
   eq(core.testFanIn(ix, 'src/core.ts'), 1, 'test fan-in')
+  eq(core.importance(ix, 'src/core.ts#coreFn'), 1, 'uses(consumer.ts) + calls(useCore, same file) = ONE distinct file')
+  eq(core.importance(ix, 'src/types.ts#Widget'), 2, 'consumer-t.ts + news.ts (makeWidget collapses into news.ts)')
+  eq(core.importance(ix, 'src/consumer.ts#useCore'), 1, 'app.ts uses + appMain calls = one file')
+  eq(core.testFanIn(ix, 'src/core.ts#coreFn'), 1, 'symbol test still tallied apart')
 })
 
 process.stdout.write('\nquery engine (blast / deps / ego / path / resolve — the headline answers):\n')
@@ -127,6 +131,54 @@ check('resolve("coreFn") finds the symbol node by substring', () => {
   ok((core.resolve(ix, 'coreFn') as string[]).includes('src/core.ts#coreFn'), 'substring resolves to the symbol id')
 })
 
+process.stdout.write('\nschema 7: uses edges, typeOnly + reexport, endLine, NewExpression (WO-4):\n')
+const edgeOf = (from: string, to: string, kind: string) => graph.edges.find((e: any) => e.from === from && e.to === to && e.kind === kind)
+check('uses edges resolve named import/re-export specifiers to their declaring symbol (file -> symbol)', () => {
+  ok(hasEdge('src/consumer.ts', 'src/core.ts#coreFn', 'uses', 'exact'), 'consumer uses coreFn')
+  ok(hasEdge('src/loop-a.ts', 'src/loop-b.ts#bVal', 'uses', 'exact'), 'loop-a uses bVal')
+  ok(hasEdge('src/barrel.ts', 'src/reexported.ts#viaBarrel', 'uses', 'exact'), 'barrel re-export uses viaBarrel (through the alias)')
+  ok(hasEdge('src/app.ts', 'src/consumer.ts#useCore', 'uses', 'exact'), 'app uses useCore')
+})
+check('NewExpression is a calls edge (new Widget() -> Widget)', () => {
+  ok(hasEdge('src/news.ts#makeWidget', 'src/types.ts#Widget', 'calls', 'inferred'), 'makeWidget instantiates Widget')
+})
+check('typeOnly rides only type-only imports/uses (emitted only when true)', () => {
+  eq(edgeOf('src/consumer-t.ts', 'src/types.ts', 'imports').typeOnly, true, 'type-only import edge')
+  eq(edgeOf('src/news.ts', 'src/types.ts', 'imports').typeOnly, undefined, 'value import edge has no flag')
+  eq(edgeOf('src/consumer-t.ts', 'src/types.ts#Widget', 'uses').typeOnly, true, 'type-only uses edge')
+  eq(edgeOf('src/news.ts', 'src/types.ts#Widget', 'uses').typeOnly, undefined, 'value uses edge has no flag')
+})
+check('reexport marks star re-exports only (named re-exports rely on their uses edges)', () => {
+  eq(edgeOf('src/entrypoint.ts', 'src/pub.ts', 'imports').reexport, true, 'export * from sets reexport')
+  eq(edgeOf('src/barrel.ts', 'src/reexported.ts', 'imports').reexport, undefined, 'named re-export does NOT set reexport')
+})
+check('endLine spans the declaration on symbols, absent on file nodes; schema is 7', () => {
+  const widget = byId.get('src/types.ts#Widget') as any
+  const coreFn = byId.get('src/core.ts#coreFn') as any
+  ok(widget.endLine >= widget.line, 'Widget endLine >= line')
+  ok(coreFn.endLine >= coreFn.line, 'coreFn endLine >= line')
+  eq((byId.get('src/core.ts') as any).endLine, undefined, 'file node has no endLine')
+  eq(graph.meta.schemaVersion, 7, 'schemaVersion 7')
+  eq(graph.meta.edgeKinds.uses, 7, 'seven uses edges')
+  eq(graph.meta.edgeKinds.calls, 3, 'three calls edges (incl. the NewExpression)')
+})
+check('symbol blast gains an exact tier: coreFn dependents split uses(exact) vs calls(inferred)', () => {
+  const bf = core.blast(ix, 'src/core.ts#coreFn', { maxDepth: 3, cap: 99 })
+  eq(bf.directCount, 2, 'two direct dependents')
+  eq(bf.exactDirectCount, 1, 'consumer.ts via uses is exact')
+  eq(bf.inferredDirectCount, 1, 'useCore via calls is inferred')
+  const consumerRow = bf.direct.find((r: { id: string }) => r.id === 'src/consumer.ts') as { kind: string }
+  eq(consumerRow.kind, 'uses', 'the consumer.ts direct row is a uses edge')
+})
+check('type-only split: Widget blast marks the compile-time-only dependent', () => {
+  const bw = core.blast(ix, 'src/types.ts#Widget', { maxDepth: 3, cap: 99 })
+  eq(bw.directCount, 3, 'consumer-t + news + makeWidget')
+  eq(bw.exactDirectCount, 2, 'two uses edges are exact')
+  eq(bw.typeOnlyDirectCount, 1, 'one dependent is compile-time-only')
+  const ctRow = bw.direct.find((r: { id: string }) => r.id === 'src/consumer-t.ts') as { typeOnly?: boolean }
+  eq(ctRow.typeOnly, true, 'consumer-t.ts is type-only')
+})
+
 process.stdout.write('\nfreshness gate:\n')
 check('a just-built graph is FRESH', () => {
   const r = checkFreshness(graph, FIXTURE, TOOL_DIR)
@@ -153,6 +205,10 @@ check('isIgnoredSource: build artifacts ignored, but a target’s own webway/ di
   ok(isIgnoredSource('/proj/.git/hooks/x.ts'), '.git ignored')
   ok(isIgnoredSource('/proj/src/foo.d.ts'), 'declaration files ignored')
   ok(!isIgnoredSource('/proj/src/app.ts'), 'normal source kept')
+})
+check('stripModuleExports: strips only statement-leading export, mid-line text survives', () => {
+  const input = '// tools export things\nexport const keep = 1\nconst s = "export inside string"\n'
+  eq(stripModuleExports(input), '// tools export things\nconst keep = 1\nconst s = "export inside string"\n', 'line-leading strip only')
 })
 
 process.stdout.write('\nstate location (S1):\n')
@@ -210,6 +266,79 @@ check('CLI tests verb names the affected test file', () => {
   ok(stdout.includes('test/core.test.ts'), 'stdout names core.test.ts')
 })
 
+process.stdout.write('\ntransitive confidence + why receipts (WO-5):\n')
+check('transitive confidence is chain-derived (all-exact chain = exact, call hop = inferred)', () => {
+  const b = core.blast(ix, 'src/core.ts', { maxDepth: 3, cap: 99 })
+  const appRow = b.transitive.find((x: { id: string }) => x.id === 'src/app.ts') as { confidence: string; via: string }
+  const mainRow = b.transitive.find((x: { id: string }) => x.id === 'src/app.ts#appMain') as { confidence: string }
+  eq(appRow.confidence, 'exact', 'app.ts reaches core.ts over imports -> imports (all exact)')
+  eq(mainRow.confidence, 'inferred', 'appMain reaches core.ts across a calls hop -> inferred')
+  eq(appRow.via, 'src/consumer.ts', 'via names the discovering predecessor')
+})
+check('type-only hop gates the transitive chain', () => {
+  const ix2 = core.indexGraph({
+    meta: {},
+    nodes: [
+      { id: 'u1', kind: 'file', name: 'u1', file: 'u1', isTest: false },
+      { id: 'u2', kind: 'file', name: 'u2', file: 'u2', isTest: false },
+      { id: 'u3', kind: 'file', name: 'u3', file: 'u3', isTest: false },
+    ],
+    edges: [
+      { from: 'u1', to: 'u2', kind: 'imports', confidence: 'exact', typeOnly: true },
+      { from: 'u2', to: 'u3', kind: 'imports', confidence: 'exact' },
+    ],
+    adjacency: {
+      u1: { dependsOn: ['u2'], dependedOnBy: [] },
+      u2: { dependsOn: ['u3'], dependedOnBy: ['u1'] },
+      u3: { dependsOn: [], dependedOnBy: ['u2'] },
+    },
+  })
+  const b = core.blast(ix2, 'u3', { maxDepth: 3, cap: 99 })
+  const r2 = b.direct.find((x: { id: string }) => x.id === 'u2') as { typeOnly?: boolean }
+  const r1 = b.transitive.find((x: { id: string }) => x.id === 'u1') as { typeOnly?: boolean; confidence: string }
+  eq(r2.typeOnly, undefined, 'the direct u2 hop is a runtime import — no type-only flag')
+  eq(r1.typeOnly, true, 'u1 reaches u3 only across a type-only hop')
+  eq(r1.confidence, 'exact', 'both hops are exact even though one is type-only')
+})
+check('why(): 2-hop all-exact receipt', () => {
+  const r = core.why(ix, 'src/core.ts', 'src/app.ts', { maxDepth: 3 }) as { chain: string[]; hops: Array<{ kind: string }>; chainConfidence: string }
+  eq(r.chain, ['src/app.ts', 'src/consumer.ts', 'src/core.ts'], 'chain is target-first, seed-member-last')
+  eq(r.hops.map((h) => h.kind), ['imports', 'imports'], 'both hops are imports edges')
+  eq(r.chainConfidence, 'exact', 'all-exact chain')
+})
+check('why(): test target chains through its tests hop; unreached returns null', () => {
+  const t = core.why(ix, 'src/core.ts', 'test/core.test.ts', { maxDepth: 3 }) as { hops: Array<{ kind: string }> }
+  eq(t.hops[0].kind, 'tests', 'first hop is the tests edge')
+  eq(core.why(ix, 'src/core.ts', 'src/orphan.ts', { maxDepth: 3 }), null, 'an unreached target returns null')
+})
+check('CLI blast --why prints the chain; unreached exits 2', () => {
+  const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'blast', 'src/core.ts', '--why', 'src/app.ts'], { cwd: FIXTURE, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  ok(stdout.includes('WHY'), 'stdout carries the WHY header')
+  ok(stdout.includes('--imports (exact)-->  src/consumer.ts'), 'stdout shows the first hop, got: ' + stdout)
+  let threw = false
+  try {
+    execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'blast', 'src/core.ts', '--why', 'src/orphan.ts'], { cwd: FIXTURE, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    threw = true
+    const err = e as { status?: number; stderr?: unknown }
+    ok((err.status ?? 0) === 2, 'exit 2 for an unreached target, got: ' + err.status)
+    ok(String(err.stderr).includes('not reached'), 'stderr says not reached, got: ' + String(err.stderr))
+  }
+  ok(threw, 'expected the unreached --why target to exit nonzero')
+})
+check('CLI blast --why rejects a flag as target (usage error, not a resolve miss)', () => {
+  let threw = false
+  try {
+    execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'blast', 'src/core.ts', '--why', '--json'], { cwd: FIXTURE, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    threw = true
+    const err = e as { status?: number; stderr?: unknown }
+    ok((err.status ?? 0) === 1, 'exit 1 usage error, got: ' + err.status)
+    ok(String(err.stderr).includes('--why needs a node id'), 'stderr carries the usage message, got: ' + String(err.stderr))
+  }
+  ok(threw, 'expected --why with a flag target to exit nonzero')
+})
+
 process.stdout.write('\nenvelope + culprit + stats diet (S5):\n')
 check('culprit naming: a package.json change is named in the STALE reason', () => {
   const g = JSON.parse(fs.readFileSync(path.join(FIXTURE, '.webway', 'webway.json'), 'utf8'))
@@ -218,7 +347,7 @@ check('culprit naming: a package.json change is named in the STALE reason', () =
   const original = existed ? fs.readFileSync(pkgPath) : null
 
   const obj = existed ? JSON.parse(original!.toString()) : {}
-  obj.probe = 1
+  obj.dependencies = { 'webway-probe': '1.0.0' }
   fs.writeFileSync(pkgPath, JSON.stringify(obj))
 
   const fr2 = checkFreshness(g, FIXTURE, TOOL_DIR)
@@ -230,12 +359,54 @@ check('culprit naming: a package.json change is named in the STALE reason', () =
     else fs.rmSync(pkgPath, { force: true })
   }
 })
+check('continuity survives a version/scripts-only package.json edit (narrowed fold)', () => {
+  const g = JSON.parse(fs.readFileSync(path.join(FIXTURE, '.webway', 'webway.json'), 'utf8'))
+  const pkgPath = path.join(FIXTURE, 'package.json')
+  const original = fs.readFileSync(pkgPath)
+  const obj = JSON.parse(original.toString())
+  obj.version = '9.9.9'
+  obj.scripts = { probe: 'true' }
+  fs.writeFileSync(pkgPath, JSON.stringify(obj))
+  try {
+    const fr = checkFreshness(g, FIXTURE, TOOL_DIR)
+    ok(fr.continuityOk === true, 'version/scripts churn must NOT break continuity')
+    ok(!fr.mustRebuild, 'no forced rebuild')
+  } finally { fs.writeFileSync(pkgPath, original) }
+})
 check('stats diet: --json is curated (manifestFiles count, no raw manifest, small line)', () => {
   const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'stats', '--json'], { cwd: FIXTURE, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   const parsed = JSON.parse(stdout) as { answer: { manifestFiles: number; manifest?: unknown } }
   ok(typeof parsed.answer.manifestFiles === 'number' && parsed.answer.manifestFiles > 0, 'manifestFiles is a positive count')
   ok(parsed.answer.manifest === undefined, 'the raw per-file manifest is NOT emitted')
   ok(stdout.trim().length < 2000, 'stats --json line stays small (< 2000 chars)')
+})
+
+process.stdout.write('\ndead exports (WO-6):\n')
+check('dead(): exactly the 5 unreferenced exported symbols; protected ones stay out', () => {
+  const d = (core.dead(ix, '') as Array<{ id: string }>).map((n) => n.id).sort()
+  // dead() is the RAW projection — makeWidget/pubFn ARE in it; entrypoint + star-re-export exclusions are query-side.
+  eq(d, ['src/app.ts#appMain', 'src/consumer-t.ts#makeW', 'src/core.ts#siblingFn', 'src/loop-b.ts#usesA', 'src/news.ts#makeWidget', 'src/orphan.ts#orphanFn', 'src/pub.ts#pubFn'].sort(), 'raw dead = 7 (2 are excluded query-side)')
+  ok(!d.includes('src/core.ts#coreFn'), 'coreFn: used + called + tested')
+  ok(!d.includes('src/types.ts#Widget'), 'Widget: a type-only uses edge still protects')
+  ok(!d.includes('src/reexported.ts#viaBarrel'), 'viaBarrel: the barrel re-export uses it')
+  ok(!d.includes('src/consumer.ts#useCore'), 'useCore: app.ts uses it')
+  ok(!d.includes('src/loop-a.ts#aVal'), 'aVal: loop-b uses it')
+  ok(!d.includes('src/loop-b.ts#bVal'), 'bVal: loop-a uses it')
+})
+check('CLI dead --json: entrypoint + star-re-export exclusions, caveats always present', () => {
+  const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'dead', '--json'], { cwd: FIXTURE, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  const a = (JSON.parse(stdout) as { answer: { candidates: Array<{ id: string; testedHow: string }>; entrypointExcluded: string[]; reexportExcluded: string[]; unresolvedEntryPoints: string[]; caveats: string[] } }).answer
+  // orphan.ts#added is a real dead const the freshness-LAG check (above) appended to orphan.ts, baked into this
+  // rebuilt FIXTURE graph; the pristine core.dead check uses the un-mutated OUT graph, so it sees 7 raw / 5 clean.
+  eq(a.candidates.map((c) => c.id), ['src/app.ts#appMain', 'src/consumer-t.ts#makeW', 'src/core.ts#siblingFn', 'src/loop-b.ts#usesA', 'src/orphan.ts#orphanFn', 'src/orphan.ts#added'], 'candidates sorted by file then line, entrypoint/star exclusions removed')
+  eq(a.entrypointExcluded, ['src/news.ts#makeWidget'], 'package.json main = src/news.ts excludes makeWidget')
+  eq(a.reexportExcluded, ['src/pub.ts#pubFn'], 'exports . -> entrypoint.ts star-chains to pub.ts')
+  eq(a.unresolvedEntryPoints, [], 'both entrypoints resolve to graph nodes')
+  ok(a.caveats.length >= 4, 'the Rice caveat block is always present')
+  eq((a.candidates.find((c) => c.id === 'src/core.ts#siblingFn') as { testedHow: string }).testedHow, 'file', 'siblingFn row carries its tested tier')
+  const text = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'dead'], { cwd: FIXTURE, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  ok(text.includes('cannot see'), 'text mode prints the caveat block')
+  ok(text.includes('testedHow file'), 'text mode shows the per-candidate tested tier')
 })
 
 // MUST run last: it mutates the fixture (touches core.ts) so the freshness gate has a diff to scope.
@@ -275,6 +446,27 @@ check('impact --staged surfaces a staged NON-ASCII filename (F1: git -z, not dro
   const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'impact', '--staged', '--json'], { cwd: g, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   const parsed = JSON.parse(stdout) as { answer: { seeds: string[] } }
   ok(parsed.answer.seeds.includes('café.ts'), 'the staged non-ASCII filename appears as a seed (git -z passes it verbatim; quotePath would drop it)')
+})
+check('impact --since <bad-ref> names the unknown ref (not "git unavailable")', () => {
+  const g = path.join(WORK, 'f1-nonascii')
+  let threw = false
+  try {
+    execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'impact', '--since', 'definitely-not-a-ref'], { cwd: g, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    threw = true
+    const err = e as { status?: number; stderr?: unknown }
+    ok((err.status ?? 0) === 1, 'exit 1')
+    ok(String(err.stderr).includes('unknown git ref: definitely-not-a-ref'), 'stderr names the ref, got: ' + String(err.stderr))
+  }
+  ok(threw, 'expected a nonzero exit')
+})
+check('CLI dead without a package.json states that nothing was excluded', () => {
+  // f1-nonascii is its own fresh git project (built above, no package.json) — a LAG there is fine for dead.
+  const g = path.join(WORK, 'f1-nonascii')
+  const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'dead', '--json'], { cwd: g, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  const a = (JSON.parse(stdout) as { answer: { candidates: Array<{ id: string }>; caveats: string[] } }).answer
+  ok(a.candidates.some((c) => c.id === 'café.ts#cafe'), 'the sole export is a candidate — no entrypoint protects it')
+  ok(a.caveats.some((c) => c.includes('no package.json entrypoints resolved')), 'names the missing-package.json caveat')
 })
 
 process.stdout.write('\ninit (S6):\n')

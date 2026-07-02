@@ -1,28 +1,44 @@
 {
   "name": "webway",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Honest blast-radius for a TypeScript codebase: if I change X, what else breaks — and is it tested? Token-cheap ranked answers for AI agents, plus a self-contained offline treemap for humans.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/onurycolak/webway.git"
+  },
+  "homepage": "https://github.com/onurycolak/webway#readme",
+  "bugs": {
+    "url": "https://github.com/onurycolak/webway/issues"
+  },
   "bin": {
     "webway": "bin/webway.mjs"
   },
   "files": [
-    "*.ts",
-    "graph-core.mjs",
-    "viewer-template.html",
-    "vendor",
+    "src",
+    "viewer",
     "bin",
     "test",
+    "dist",
+    "webway.annotations.example.json",
     "README.md",
+    "ROADMAP.md",
     "LICENSE"
   ],
+  "exports": {
+    "./schema": "./dist/schema.js",
+    "./graph-core": "./dist/graph-core.js",
+    "./package.json": "./package.json"
+  },
   "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsx build.ts",
-    "watch": "tsx watch.ts",
+    "build": "tsx src/build.ts",
+    "watch": "tsx src/watch.ts",
     "test": "tsx test/run.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "bundle": "esbuild src/query.ts src/build.ts src/watch.ts src/install-hooks.ts src/schema.ts src/graph-core.mjs --bundle --platform=node --format=cjs --outdir=dist --external:typescript --log-level=warning",
+    "prepublishOnly": "npm run bundle && npm test"
   },
   "dependencies": {
     "tsx": "^4.0.0"
@@ -37,7 +53,8 @@
   },
   "devDependencies": {
     "typescript": "^5.0.0",
-    "@types/node": "^20.0.0"
+    "@types/node": "^20.0.0",
+    "esbuild": "^0.24.0"
   },
   "keywords": [
     "dependency-graph",

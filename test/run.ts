@@ -8,9 +8,11 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { checkFreshness } from '../freshness'
-import { isIgnoredSource } from '../manifest'
-import * as core from '../graph-core.mjs'
+import { checkFreshness } from '../src/freshness'
+import { isIgnoredSource } from '../src/manifest'
+import { writeViewerHtml } from '../src/inline-viewer'
+import { computeCycles } from '../src/scc'
+import * as core from '../src/graph-core.mjs'
 
 const TOOL_DIR = path.resolve(__dirname, '..')
 const FIXTURE_SRC = path.join(__dirname, 'fixture')
@@ -40,7 +42,7 @@ const ok = (c: boolean, msg: string): void => { if (!c) throw new Error(msg) }
 fs.rmSync(WORK, { recursive: true, force: true })
 fs.cpSync(FIXTURE_SRC, FIXTURE, { recursive: true })
 fs.mkdirSync(OUT, { recursive: true })
-execFileSync(tsxBin, [path.join(TOOL_DIR, 'build.ts'), FIXTURE], { env: { ...process.env, WEBWAY_OUT: OUT }, stdio: 'pipe' })
+execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), FIXTURE], { env: { ...process.env, WEBWAY_OUT: OUT }, stdio: 'pipe' })
 
 const graph = JSON.parse(fs.readFileSync(path.join(OUT, 'webway.json'), 'utf8'))
 const ix = core.indexGraph(graph)
@@ -151,6 +153,192 @@ check('isIgnoredSource: build artifacts ignored, but a target’s own webway/ di
   ok(isIgnoredSource('/proj/.git/hooks/x.ts'), '.git ignored')
   ok(isIgnoredSource('/proj/src/foo.d.ts'), 'declaration files ignored')
   ok(!isIgnoredSource('/proj/src/app.ts'), 'normal source kept')
+})
+
+process.stdout.write('\nstate location (S1):\n')
+// The default out dir is <root>/.webway, so artifacts live with the project and query finds them by cwd.
+const env2 = { ...process.env }
+delete env2.WEBWAY_OUT
+check('default build writes artifacts into <root>/.webway/', () => {
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), FIXTURE], { env: env2, stdio: 'pipe' })
+  ok(fs.existsSync(path.join(FIXTURE, '.webway', 'webway.json')), '.webway/webway.json exists')
+  ok(fs.existsSync(path.join(FIXTURE, '.webway', 'webway.html')), '.webway/webway.html exists')
+})
+check('query finds the graph by cwd (stats exits 0 from inside the project)', () => {
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'stats'], { cwd: FIXTURE, stdio: 'pipe' })
+})
+check('sidecars are folded into the manifest + applied to nodes (honesty + gate)', () => {
+  fs.writeFileSync(path.join(FIXTURE, 'webway.annotations.json'), JSON.stringify({ 'src/core.ts': { owner: 'team-x' } }))
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), FIXTURE], { env: env2, stdio: 'pipe' })
+
+  const g = JSON.parse(fs.readFileSync(path.join(FIXTURE, '.webway', 'webway.json'), 'utf8'))
+  ok('webway.annotations.json' in g.meta.manifest, 'annotations sidecar tracked in the manifest')
+  const coreNode = g.nodes.find((n: { id: string }) => n.id === 'src/core.ts') as { annotations?: { owner?: string } }
+  eq(coreNode.annotations?.owner, 'team-x', 'annotation applied to the node')
+
+  fs.appendFileSync(path.join(FIXTURE, 'webway.annotations.json'), '\n')
+  ok(checkFreshness(g, FIXTURE, TOOL_DIR).changed.includes('webway.annotations.json'), 'a sidecar edit surfaces as a LAG')
+})
+
+process.stdout.write('\nrunner (S2):\n')
+// The published CLI runs prebuilt dist/*.js under plain node — bundle it, then prove node runs the bundle
+// against the FIXTURE's default-path graph (left in place by the S1 section above).
+check('npm run bundle emits dist/query.js and dist/build.js', () => {
+  execFileSync('npm', ['run', 'bundle'], { cwd: TOOL_DIR, stdio: 'pipe' })
+  ok(fs.existsSync(path.join(TOOL_DIR, 'dist', 'query.js')), 'dist/query.js exists')
+  ok(fs.existsSync(path.join(TOOL_DIR, 'dist', 'build.js')), 'dist/build.js exists')
+})
+check('node dist/query.js stats runs from inside the project (exit 0)', () => {
+  execFileSync(process.execPath, [path.join(TOOL_DIR, 'dist', 'query.js'), 'stats'], { cwd: FIXTURE, stdio: 'pipe' })
+})
+
+process.stdout.write('\naffected tests (S3):\n')
+check('blast names the test files at each depth (directCount stays depth-1)', () => {
+  const b = core.blast(ix, 'src/core.ts', { maxDepth: 3, cap: 9999 }) as { tests: Array<{ id: string; depth: number; via: string }>; testDirectCount: number; testCount: number }
+  ok(b.tests.some((t) => t.id === 'test/core.test.ts' && t.depth === 1), 'core.test.ts named at depth 1')
+  eq(b.testDirectCount, b.tests.filter((t) => t.depth === 1).length, 'testDirectCount == depth-1 tests')
+  eq(core.blast(ix, 'src/consumer.ts', { maxDepth: 3, cap: 9999 }).testCount, 0, 'nothing tests consumer')
+})
+check('tests are collected transitively (depth > 1, named with via)', () => {
+  const mini = core.indexGraph({ meta: {}, nodes: [ { id: 'a.ts', kind: 'file', name: 'a.ts', file: 'a.ts', isTest: false }, { id: 'b.ts', kind: 'file', name: 'b.ts', file: 'b.ts', isTest: false }, { id: 't.test.ts', kind: 'test', name: 't.test.ts', file: 't.test.ts', isTest: true } ], edges: [ { from: 'b.ts', to: 'a.ts', kind: 'imports', confidence: 'exact' }, { from: 't.test.ts', to: 'b.ts', kind: 'tests', confidence: 'exact' } ], adjacency: { 'a.ts': { dependsOn: [], dependedOnBy: ['b.ts'] }, 'b.ts': { dependsOn: ['a.ts'], dependedOnBy: ['t.test.ts'] }, 't.test.ts': { dependsOn: ['b.ts'], dependedOnBy: [] } } })
+  const mb = core.blast(mini, 'a.ts', { maxDepth: 3, cap: 99 })
+  eq(mb.tests, [{ id: 't.test.ts', depth: 2, via: 'b.ts' }], 'transitive test named with via')
+  eq(mb.testDirectCount, 0, 'no direct test'); eq(mb.testCount, 1, 'one test total')
+})
+check('CLI tests verb names the affected test file', () => {
+  const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'tests', 'src/core.ts'], { cwd: FIXTURE, stdio: 'pipe', encoding: 'utf8' })
+  ok(stdout.includes('test/core.test.ts'), 'stdout names core.test.ts')
+})
+
+process.stdout.write('\nenvelope + culprit + stats diet (S5):\n')
+check('culprit naming: a package.json change is named in the STALE reason', () => {
+  const g = JSON.parse(fs.readFileSync(path.join(FIXTURE, '.webway', 'webway.json'), 'utf8'))
+  const pkgPath = path.join(FIXTURE, 'package.json')
+  const existed = fs.existsSync(pkgPath)
+  const original = existed ? fs.readFileSync(pkgPath) : null
+
+  const obj = existed ? JSON.parse(original!.toString()) : {}
+  obj.probe = 1
+  fs.writeFileSync(pkgPath, JSON.stringify(obj))
+
+  const fr2 = checkFreshness(g, FIXTURE, TOOL_DIR)
+  try {
+    ok(fr2.continuityOk === false, 'a package.json change breaks continuity')
+    ok(String(fr2.reason).includes('package.json'), 'the reason names package.json, got: ' + fr2.reason)
+  } finally {
+    if (existed) fs.writeFileSync(pkgPath, original!)
+    else fs.rmSync(pkgPath, { force: true })
+  }
+})
+check('stats diet: --json is curated (manifestFiles count, no raw manifest, small line)', () => {
+  const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'stats', '--json'], { cwd: FIXTURE, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  const parsed = JSON.parse(stdout) as { answer: { manifestFiles: number; manifest?: unknown } }
+  ok(typeof parsed.answer.manifestFiles === 'number' && parsed.answer.manifestFiles > 0, 'manifestFiles is a positive count')
+  ok(parsed.answer.manifest === undefined, 'the raw per-file manifest is NOT emitted')
+  ok(stdout.trim().length < 2000, 'stats --json line stays small (< 2000 chars)')
+})
+
+// MUST run last: it mutates the fixture (touches core.ts) so the freshness gate has a diff to scope.
+process.stdout.write('\nimpact (S4):\n')
+check('impact --json: union of affected code + tests over a touched file', () => {
+  fs.appendFileSync(path.join(FIXTURE, 'src/core.ts'), '\n// impact-probe\n')
+  const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'impact', '--json'], { cwd: FIXTURE, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  const parsed = JSON.parse(stdout) as { v: number; freshness: { fresh: boolean } | null; answer: { seeds: string[]; affected: Array<{ id: string }>; tests: Array<{ id: string }> } }
+  eq(parsed.v, 1, 'envelope version')
+  ok(!!parsed.freshness && parsed.freshness.fresh === false, 'freshness envelope reports not-fresh (core.ts was just touched)')
+  const r = parsed.answer
+  ok(r.seeds.includes('src/core.ts'), 'the touched file is a seed')
+  ok(r.affected.some((a) => a.id === 'src/consumer.ts'), 'consumer.ts is in the union blast')
+  ok(r.tests.some((t) => t.id === 'test/core.test.ts'), 'core.test.ts is in the tests to run')
+})
+check('impact --staged fails politely when the tree is not a git repo', () => {
+  let threw = false
+  try {
+    execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'impact', '--staged'], { cwd: FIXTURE, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (e) {
+    threw = true
+    const err = e as { status?: number; stderr?: unknown }
+    ok((err.status ?? 0) > 0, 'nonzero exit on missing git repo')
+    ok(String(err.stderr).includes('git'), 'stderr mentions git')
+  }
+  ok(threw, 'expected --staged to throw outside a git repo')
+})
+check('impact --staged surfaces a staged NON-ASCII filename (F1: git -z, not dropped by core.quotePath)', () => {
+  const g = path.join(WORK, 'f1-nonascii')
+  fs.rmSync(g, { recursive: true, force: true })
+  fs.mkdirSync(g, { recursive: true })
+  fs.writeFileSync(path.join(g, 'tsconfig.json'), JSON.stringify({ compilerOptions: { module: 'esnext', target: 'esnext' }, include: ['*.ts'] }))
+  fs.writeFileSync(path.join(g, 'café.ts'), 'export const cafe = 1\n')
+  execFileSync('git', ['init'], { cwd: g, stdio: 'pipe' })
+  execFileSync('git', ['add', 'café.ts'], { cwd: g, stdio: 'pipe' }) // staged as an addition — no commit needed
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), g], { cwd: g, stdio: 'pipe' })
+  const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'impact', '--staged', '--json'], { cwd: g, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  const parsed = JSON.parse(stdout) as { answer: { seeds: string[] } }
+  ok(parsed.answer.seeds.includes('café.ts'), 'the staged non-ASCII filename appears as a seed (git -z passes it verbatim; quotePath would drop it)')
+})
+
+process.stdout.write('\ninit (S6):\n')
+const BEGIN6 = '<!-- webway:begin -->'
+check('init: wires the agent fragment + gitignore without rebuilding (graph already exists)', () => {
+  const errFile = path.join(WORK, 'init.err')
+  const fd = fs.openSync(errFile, 'w')
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'init'], { cwd: FIXTURE, stdio: ['ignore', 'pipe', fd], encoding: 'utf8' })
+  fs.closeSync(fd)
+  ok(!fs.readFileSync(errFile, 'utf8').includes('building first'), 'graph already existed — init must not rebuild')
+
+  const agents = path.join(FIXTURE, 'AGENTS.md')
+  ok(fs.existsSync(agents), 'AGENTS.md created')
+  const ac = fs.readFileSync(agents, 'utf8')
+  ok(ac.indexOf(BEGIN6) >= 0 && ac.indexOf(BEGIN6) === ac.lastIndexOf(BEGIN6), 'exactly one begin marker')
+  ok(ac.includes('webway blast'), 'fragment names webway blast')
+  ok(fs.readFileSync(path.join(FIXTURE, '.gitignore'), 'utf8').split('\n').some((l) => l.trim() === '.webway/'), 'gitignore has a .webway/ line')
+})
+check('init is idempotent: second run keeps one marker + one gitignore line', () => {
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'init'], { cwd: FIXTURE, stdio: 'pipe', encoding: 'utf8' })
+  const ac = fs.readFileSync(path.join(FIXTURE, 'AGENTS.md'), 'utf8')
+  ok(ac.indexOf(BEGIN6) >= 0 && ac.indexOf(BEGIN6) === ac.lastIndexOf(BEGIN6), 'still exactly one marker')
+  eq(fs.readFileSync(path.join(FIXTURE, '.gitignore'), 'utf8').split('\n').filter((l) => l.trim() === '.webway/').length, 1, 'exactly one .webway/ line')
+})
+check('init prefers an existing CLAUDE.md and does not recreate AGENTS.md', () => {
+  fs.rmSync(path.join(FIXTURE, 'AGENTS.md'), { force: true })
+  fs.writeFileSync(path.join(FIXTURE, 'CLAUDE.md'), '# fixture\n')
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'init'], { cwd: FIXTURE, stdio: 'pipe', encoding: 'utf8' })
+  const cc = fs.readFileSync(path.join(FIXTURE, 'CLAUDE.md'), 'utf8')
+  ok(cc.includes(BEGIN6) && cc.includes('webway blast'), 'fragment injected into CLAUDE.md')
+  ok(!fs.existsSync(path.join(FIXTURE, 'AGENTS.md')), 'AGENTS.md not recreated')
+})
+
+process.stdout.write('\nviewer data-island escape (S8 security):\n')
+check('a </script> in a file path cannot break out of the data island — any tag case', () => {
+  const outDir = path.join(WORK, 'viewer-escape')
+  fs.mkdirSync(outDir, { recursive: true })
+  // A path assembled across the separator from an untrusted repo: dir `x<` + file `SCRIPT>…` -> `x</SCRIPT>…`.
+  // Uppercase on purpose: the HTML parser closes </script> case-insensitively, so this is the exact vector a
+  // lowercase-only escape missed.
+  const evil = 'x</SCRIPT><img src=x onerror=alert(1)>.ts'
+  const g = { meta: {}, nodes: [{ id: evil, kind: 'file', name: 'x', file: evil, dir: 'x<', module: 'x<', line: 1, exported: true, isTest: false, tested: false, testedHow: 'none' }], edges: [], adjacency: {} }
+  writeViewerHtml(g as never, TOOL_DIR, outDir) // uses the REAL viewer/ template + graph-core
+  const html = fs.readFileSync(path.join(outDir, 'webway.html'), 'utf8')
+  const marker = 'id="graph-data" type="application/json">'
+  const s = html.indexOf(marker) + marker.length
+  const island = html.slice(s, html.indexOf('</script>', s))
+  ok(island.indexOf('<') === -1, 'no raw < survives in the data island (every < escaped to the \\u003c JSON escape)')
+  ok(island.indexOf('\\u003c') >= 0, 'the path\'s < was neutralized to \\u003c')
+})
+
+process.stdout.write('\ncomputeCycles (extracted Tarjan):\n')
+const adjOf = (deps: Record<string, string[]>) => Object.fromEntries(Object.entries(deps).map(([k, v]) => [k, { dependsOn: v, dependedOnBy: [] }]))
+check('a self-loop is not a non-trivial cycle (size-1 SCC filtered)', () => {
+  eq(computeCycles(['a'], adjOf({ a: ['a'] }) as never), [], 'a self-dependency is not a size>1 SCC')
+})
+check('a pure DAG has no cycles', () => {
+  eq(computeCycles(['a', 'b', 'c'], adjOf({ a: ['b'], b: ['c'], c: [] }) as never), [], 'no SCC>1 in a DAG')
+})
+check('two disjoint cycles, sorted largest-first', () => {
+  const c = computeCycles(['a', 'b', 'c', 'd', 'e'], adjOf({ a: ['b'], b: ['a'], c: ['d'], d: ['e'], e: ['c'] }) as never)
+  eq(c.map((s) => s.length), [3, 2], 'the 3-cycle sorts before the 2-cycle')
+  eq([...c[0]!].sort(), ['c', 'd', 'e'], '3-member SCC')
+  eq([...c[1]!].sort(), ['a', 'b'], '2-member SCC')
 })
 
 fs.rmSync(WORK, { recursive: true, force: true })

@@ -3,22 +3,25 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as crypto from 'node:crypto'
 import { buildManifest, isIgnoredSource } from './manifest'
-import { computeContinuityKey } from './continuity'
+import { computeContinuityKey, computeContinuityParts } from './continuity'
+import { computeCycles } from './scc'
+import { writeViewerHtml } from './inline-viewer'
 import { resolveRoot } from './root'
+import { TOOL_DIR } from './runner'
 import { SCHEMA_VERSION, type NodeKind, type EdgeKind, type Confidence, type GNode, type GEdge, type Graph } from './schema'
 
-const TOOL_DIR = __dirname
 const ROOT = resolveRoot(process.argv[2])
 const configPath = path.join(ROOT, 'tsconfig.json')
 if (!fs.existsSync(configPath)) {
   throw new Error('tsconfig.json not found at ' + configPath + ' - pass the project root as the first argument')
 }
 
-// TOOL_DIR is where the tool's own source lives (template, graph-core, vendor, annotations, extractor files for
-// the continuity key) — always read from here. OUT_DIR is where the generated webway.json/.html are WRITTEN;
-// defaults to TOOL_DIR but overridable (WEBWAY_OUT) so a test build can target a temp dir without clobbering
-// the real graph.
-const OUT_DIR = process.env.WEBWAY_OUT ? path.resolve(process.env.WEBWAY_OUT) : TOOL_DIR
+// TOOL_DIR (from runner: the package root, resolved from src/ under tsx or dist/ from a bundle) is where the
+// tool's own assets live (viewer/ template, src/ graph-core + extractor files for the continuity key). OUT_DIR
+// is where the generated webway.json/.html are WRITTEN;
+// defaults to <root>/.webway so artifacts live with the project they describe, overridable (WEBWAY_OUT) so
+// a test build can target a temp dir without clobbering the real graph.
+const OUT_DIR = process.env.WEBWAY_OUT ? path.resolve(process.env.WEBWAY_OUT) : path.join(ROOT, '.webway')
 
 const configFile = ts.readConfigFile(configPath, ts.sys.readFile)
 const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, ROOT)
@@ -309,7 +312,8 @@ const loadOptionalJson = (p: string, label: string): unknown => {
   }
 }
 
-const annPath = path.join(TOOL_DIR, 'webway.annotations.json')
+// Hand-kept sidecars live in the analyzed repo (committable + PR-reviewable), not in the tool dir.
+const annPath = path.join(ROOT, 'webway.annotations.json')
 let orphanAnnotations: string[] = []
 const ann = loadOptionalJson(annPath, 'webway.annotations.json') as Record<string, Record<string, unknown>> | null
 
@@ -321,7 +325,8 @@ if (ann) {
   }
 }
 
-const wiresPath = path.join(TOOL_DIR, 'webway.wires.json')
+// Hand-kept sidecar in the analyzed repo (committable + PR-reviewable), not in the tool dir.
+const wiresPath = path.join(ROOT, 'webway.wires.json')
 let wireCount = 0
 const wiresSkipped: string[] = []
 const wires = loadOptionalJson(wiresPath, 'webway.wires.json') as Array<{ from: string; to: string; note?: string }> | null
@@ -350,66 +355,12 @@ for (const v of Object.values(adjacency)) {
   v.dependedOnBy = [...new Set(v.dependedOnBy)]
 }
 
-// Tarjan SCC over the dependsOn graph (iterative, O(V+E)) -> non-trivial cycles (size > 1). A typical codebase
-// is ~99% a DAG; the few real cycles are design smells AND make blast/deps mutual among their members, so meta.cycles
-// surfaces them and graph-core flags 'mutual'. NOT condensed into super-nodes: far too few nodes to be worth it.
-const computeCycles = (): string[][] => {
-  const index = new Map<string, number>()
-  const low = new Map<string, number>()
-  const onStack = new Set<string>()
-  const stack: string[] = []
-  let idx = 0
-  const sccs: string[][] = []
-
-  for (const start of nodes.keys()) {
-    if (index.has(start)) continue
-    const work: Array<{ v: string; i: number }> = [{ v: start, i: 0 }]
-
-    while (work.length) {
-      const frame = work[work.length - 1]!
-      const v = frame.v
-
-      if (frame.i === 0) {
-        index.set(v, idx)
-        low.set(v, idx)
-        idx++
-        stack.push(v)
-        onStack.add(v)
-      }
-
-      const succ = adjacency[v] ? adjacency[v]!.dependsOn : []
-      if (frame.i < succ.length) {
-        const w = succ[frame.i]!
-        frame.i++
-        if (!index.has(w)) work.push({ v: w, i: 0 })
-        else if (onStack.has(w)) low.set(v, Math.min(low.get(v)!, index.get(w)!))
-      } else {
-        if (low.get(v) === index.get(v)) {
-          const comp: string[] = []
-          for (;;) {
-            const w = stack.pop()!
-            onStack.delete(w)
-            comp.push(w)
-            if (w === v) break
-          }
-          if (comp.length > 1) sccs.push(comp)
-        }
-        work.pop()
-        if (work.length) {
-          const p = work[work.length - 1]!.v
-          low.set(p, Math.min(low.get(p)!, low.get(v)!))
-        }
-      }
-    }
-  }
-
-  return sccs.sort((a, b) => b.length - a.length)
-}
-
-const cycles = computeCycles()
+const cycles = computeCycles(nodes.keys(), adjacency)
 
 const nodeList = [...nodes.values()]
 const fileRels = nodeList.filter((n) => n.kind === 'file' || n.kind === 'test').map((n) => n.id)
+// Sidecars shape the graph, so the gate must see their drift (edit them -> the manifest LAGS until rebuild).
+const sidecars = ['webway.annotations.json', 'webway.wires.json'].filter((f) => fs.existsSync(path.join(ROOT, f)))
 // "untested" = exported functions with NO SYMBOL test (none + file-incidental), matching `query untested` and
 // graph-core.untested(). The strict no-test-at-all tier is untested - weaklyTested. (Was `!n.tested` = the
 // none tier only, which contradicted the headline + note — fixed.)
@@ -439,7 +390,8 @@ const graph: Graph = {
     builtAt: new Date().toISOString(),
     schemaVersion: SCHEMA_VERSION,
     continuityKey: computeContinuityKey(ROOT, TOOL_DIR),
-    manifest: buildManifest(ROOT, fileRels),
+    continuityParts: computeContinuityParts(ROOT, TOOL_DIR),
+    manifest: buildManifest(ROOT, [...fileRels, ...sidecars]),
     note: 'Structural graph from the TypeScript compiler. imports + file-level test edges = exact; calls + symbol-precise test edges + wires = inferred. "tested" = a test imports the file (file) or exercises the named symbol (symbol); NOT coverage. untestedExportedFunctions = no symbol test (none + file-incidental); weaklyTestedExportedFunctions = the file-incidental subset. meta.cycles = non-trivial dependency cycles. meta.manifest + continuityKey drive the freshness gate.',
   },
   nodes: nodeList,
@@ -458,35 +410,9 @@ const writeAtomic = (p: string, data: string): void => {
 
 writeAtomic(jsonPath, JSON.stringify(graph))
 
-const templatePath = path.join(TOOL_DIR, 'viewer-template.html')
+// Viewer packaging is isolated (src/inline-viewer.ts) and non-critical: a failure must not kill the json write.
 try {
-if (fs.existsSync(templatePath)) {
-  const libFiles = ['cytoscape.min.js']
-  const lib = libFiles
-    .map((f) => {
-      const p = path.join(TOOL_DIR, 'vendor', f)
-      return fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : ''
-    })
-    .join('\n;\n')
-    .split('</script')
-    .join('<\\/script')
-
-  const corePath = path.join(TOOL_DIR, 'graph-core.mjs')
-  const core = fs.existsSync(corePath)
-    ? fs.readFileSync(corePath, 'utf8').split('export ').join('').split('</script').join('<\\/script')
-    : ''
-  // Neutralize any `</script>` inside a file path so the data island can't be broken out of (the inlined
-  // lib/core already do this). `<\/script` round-trips through JSON.parse to the original `</script`.
-  const data = JSON.stringify(graph).split('</script').join('<\\/script')
-
-  const html = fs
-    .readFileSync(templatePath, 'utf8')
-    .replace('/*__CYTOSCAPE__*/', () => lib)
-    .replace('/*__GRAPH_CORE__*/', () => core)
-    .replace('/*__GRAPH_DATA__*/', () => data)
-
-  writeAtomic(path.join(OUT_DIR, 'webway.html'), html)
-}
+  writeViewerHtml(graph, TOOL_DIR, OUT_DIR)
 } catch (e) {
   process.stderr.write('viewer HTML generation failed (json is still written): ' + (e instanceof Error ? e.message : String(e)) + '\n')
 }
@@ -504,3 +430,14 @@ process.stdout.write(
     '',
   ].join('\n'),
 )
+
+// Nudge (only for a real project build, never a WEBWAY_OUT test run) so generated artifacts don't get committed.
+if (!process.env.WEBWAY_OUT) {
+  const gi = path.join(ROOT, '.gitignore')
+  if (fs.existsSync(gi)) {
+    const lines = fs.readFileSync(gi, 'utf8').split('\n').map((l) => l.trim())
+    if (!lines.includes('.webway/') && !lines.includes('.webway')) {
+      process.stderr.write('hint: add ".webway/" to your .gitignore (webway init does this for you)\n')
+    }
+  }
+}

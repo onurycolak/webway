@@ -1,182 +1,130 @@
 # webway
 
-**Honest blast-radius for a TypeScript codebase.** It answers one question cheaply and honestly: **if I change X, what else is affected, and is it tested?** — token-cheap ranked answers for an AI agent, plus a self-contained offline treemap for humans.
+**Honest blast-radius for TypeScript: if I change X, what breaks — and which tests cover it?**
 
-> The name is from the Aeldari Webway (Warhammer 40k): a vast hidden network of paths linking everything — like your codebase's dependency graph, and this is your map through it.
+webway builds one graph from the TypeScript compiler and answers change questions from it, with three properties most dependency tools skip. Every answer is labeled **exact vs inferred** — a guess can never masquerade as a fact. **Tests are fused into impact** — it names the test files to run, not a coverage count. And a **fail-closed freshness gate** refuses to answer from a graph built by different rules, with a sub-second staleness check on every query.
 
-This file is a **standalone handoff** - it assumes no prior context. A fresh session should be able to read only this and continue. The tool is repo-agnostic: point it at any project with a `tsconfig.json`. (The example paths below are illustrative — swap in your own.)
+It is built for AI coding agents the way LSP was built for editors: token-cheap ranked answers, a machine envelope (`--json`), and context-file integration via `webway init`. Humans get the same graph as an offline treemap.
 
----
+<!-- Visual assets live on the gh-pages branch, never in main; a 404 here just means gh-pages hasn't had its first publish yet. -->
+![The offline viewer: the treemap — every file a box sized by blast radius, teal tested, amber untested — and the wiring view bundling every exact import into strands](https://raw.githubusercontent.com/onurycolak/webway/gh-pages/hero.png)
 
-## 1. The idea: one model, two consumers
+**[Try the live demo](https://onurycolak.github.io/webway/)** — the full viewer built against a real codebase, zero install.
 
-webway builds **one** graph from the TypeScript compiler and serves it to two very different consumers:
+The viewer is one self-contained HTML file — library and data inlined, no server, no network. A third lens, **Wiring**, shows every exact import as a hierarchically-bundled strand — coupling reads as thick bundles, dependency cycles in amber.
 
-- **An AI / CLI** doing lookups - wants a short, exact, token-cheap answer ("blast radius of X"), never a picture. Served by `query.ts` over `webway.json`.
-- **A human** wanting to understand structure and see impact - served by a self-contained interactive page, `webway.html`.
+## Quickstart (60 seconds)
 
-The graph is a **projection of the code**: regenerated, never hand-edited. A thin annotations layer is the only hand-kept part.
+An npm-registry release is imminent and shortens all of this to `npx webway …`. Until then (Node 18+):
 
----
-
-## 2. Install & where it points
-
-webway is its own package (MIT). It analyses **your repo's own TypeScript** (the version is folded into the freshness key), so `typescript` is a peer dependency; `tsx` is bundled to run the scripts.
-
-```
-npm install        # in the webway repo: pulls tsx + dev typescript
+```sh
+git clone https://github.com/onurycolak/webway.git
+cd webway && npm install && npm run bundle && npm link
 ```
 
-**Which project does it analyse?** `resolveRoot()` picks, in order: an explicit path argument → `$WEBWAY_ROOT` → the nearest `tsconfig.json` walking up from the current directory. So running `webway build` from inside your project just works — no hardcoded paths. A read (`blast`/`deps`/…) instead uses the root the graph was *actually* built against (`meta.root`), so it can never gate the wrong tree.
+Then, from inside any TypeScript project:
 
----
-
-## 3. Quickstart
-
-```
-# build / refresh the graph (~9-12s) -> webway.json + webway.html
-webway build                       # run from inside your project (finds tsconfig.json)
-
-# AI lookups (all print a freshness banner to stderr first) — paths are illustrative
-webway blast src/db/client.ts
-webway deps fetchUser
-webway neighbours saveOrder
-webway path src/api/checkout.ts src/db/client.ts
-webway untested src/services
-webway cycles
-webway reconcile                   # = full rebuild
-
-# human view
-webway open                        # opens webway.html in your browser
+```sh
+webway build                     # one compiler pass -> .webway/webway.json + webway.html
+webway blast src/db/client.ts    # who breaks if you change this — ranked, exact vs inferred
+webway impact                    # union blast of everything you changed + the tests to run
+webway open                      # the treemap viewer (offline, self-contained)
+webway init                      # wire it into AGENTS.md / CLAUDE.md so your agent uses it
 ```
 
-Without installing the `webway` bin, every command also works as `npx tsx <webway>/<script>.ts …` (e.g. `npx tsx ../webway/build.ts`), or via the npm scripts (`npm run build`, `npm test`). Paths are resolved by the scripts, so cwd only matters for the tsconfig walk-up.
+Rather not `npm link`? `node <clone>/bin/webway.mjs <verb>` is the same thing.
 
----
+## Verbs
 
-## 4. Files
+`webway build [root]` builds the graph (root defaults to the nearest `tsconfig.json`). Reads run the freshness gate before answering.
 
-| File | Role |
+| verb | answers |
 |---|---|
-| `build.ts` | The extractor. Full TS-compiler pass over your project root -> writes `webway.json` + `webway.html`. Also stamps `meta.{manifest, continuityKey, schemaVersion, builtAt}`. Atomic writes (temp + rename). |
-| `graph-core.mjs` | The shared brain (pure traversal + ranking): `indexGraph`, `blast`, `deps`, `ego`, `evidencePath`, `importance`, `resolve`, `untested`. Imported by `query.ts` AND inlined into the viewer, so the AI and the picture never disagree. Plain JS (no build step, browser-safe). |
-| `query.ts` | The CLI / AI face. Runs the freshness gate, then answers. |
-| `schema.ts` | The graph data contract: `GNode`/`GEdge`/`Graph` types + `SCHEMA_VERSION`, co-located so the shape and its version can't drift. One owner for what every consumer relies on. |
-| `manifest.ts` | Change detection: `buildManifest` (per-file mtime/size/git-blob-sha), `diffManifest` (changed/added/deleted), `listSources`, and `isIgnoredSource` - the single source-boundary predicate `build.ts` + the watcher share. |
-| `continuity.ts` | `computeContinuityKey` (re-exports `SCHEMA_VERSION` from `schema.ts`) - "is this graph even built by the current rules?". |
-| `freshness.ts` | `checkFreshness` + `freshnessBanner` - the gate logic. |
-| `watch.ts` | Optional keep-warm watcher: debounced, single-flight, gated background rebuild on source edits (see Freshness). Not auto-run. |
-| `install-hooks.ts` | Optional: writes host-side git hooks (see Freshness). Not auto-run. |
-| `viewer-template.html` | The viewer source. `build.ts` inlines cytoscape + `graph-core.mjs` + the data into `webway.html`. |
-| `vendor/cytoscape.min.js` | Vendored graph lib (the only inlined lib; viewer is fully offline). |
-| `test/fixture/` + `test/run.ts` | A frozen tiny fixture repo + a `node:assert` runner that builds it and asserts exact/inferred edges, the tested tiers, cycles, the untested split, code fan-in, and the freshness gate. Run: `webway test` (or `npm test`). |
-| `webway.json` | Generated graph (gitignored). |
-| `webway.html` | Generated self-contained viewer (gitignored). |
-| `webway.annotations.example.json` | Example of the hand-kept notes layer. |
+| `blast <id\|substr>` | who breaks if you change this: transitive dependents, ranked, hop-bounded, exact vs inferred split |
+| `deps <id\|substr>` | what this transitively needs |
+| `tests <id\|substr>` | which test files exercise this, transitively — run these before/after changing it |
+| `impact [--staged\|--since <ref>]` | union blast of the diff (default: everything changed since the graph was built) + the tests to run |
+| `neighbours <id\|substr>` | direct dependents + dependencies (1 hop, ranked) |
+| `path <from> <to>` | a concrete dependency chain — the evidence a link is real |
+| `node <id\|substr>` | facts: file, line, tested, importance, degree |
+| `find <substr>` | list matching node ids |
+| `untested [module]` | exported functions with no symbol test, split none vs file-incidental |
+| `cycles` | dependency cycles (non-trivial SCCs; blast/deps among members is mutual) |
+| `stats` | graph summary |
+| `init` | build if needed + wire this repo: agent fragment into AGENTS.md/CLAUDE.md, `.webway/` into .gitignore |
+| `open` | open the treemap viewer from this project's `.webway/` |
+| `reconcile` | full rebuild (refreshes call edges + the manifest) |
+| `watch` | keep the graph warm in the background (debounced, single-flight rebuilds after edits settle) |
+| `install-hooks [root]` | git hooks that rebuild after branch switch / pull / rebase — use watch OR hooks, not both |
 
----
+Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`. Ids are `path/file.ts` (a file) or `path/file.ts#symbol` (a function/class/const); a substring resolves if unique, otherwise you get a pick-list.
 
-## 5. Data model (`webway.json`)
+## For AI agents
 
-```
-{
-  meta: {
-    fileCount, symbolCount, nodeCount, edgeCount, edgeKinds,
-    untestedExportedFunctions, builtAt, schemaVersion, tsVersion,
-    continuityKey,                 // freshness: rules fingerprint
-    manifest: { [relPath]: { mtime, size, sha } },   // freshness: content receipt
-    ...
-  },
-  nodes: [ { id, kind, name, file, dir, module, line, exported, tested, testedHow, annotations? } ],
-  edges: [ { from, to, kind, confidence } ],
-  adjacency: { [id]: { dependsOn: [...], dependedOnBy: [...] } }   // precomputed both directions
-}
+**What `init` injects.** `webway init` builds the graph if absent, then maintains a marker-fenced block in `AGENTS.md` (or `CLAUDE.md`, if that is what the repo has) teaching the loop: blast at plan time, impact + its tests before commit, reconcile at task boundaries, the exit-code semantics. Re-running replaces the block in place; it also adds `.webway/` to `.gitignore`.
+
+**The envelope.** `--json` on any query verb prints a single JSON line; the human freshness banner goes to stderr, never stdout:
+
+```json
+{ "v": 1,
+  "freshness": { "fresh": false, "mustRebuild": false, "builtAt": "2026-07-02T09:00:00.000Z",
+                 "changed": 2, "added": 0, "deleted": 0,
+                 "changedFiles": ["src/db/client.ts", "src/api/checkout.ts"], "reason": null },
+  "answer": { "…": "the verb's payload" } }
 ```
 
-- **Node id:** `path/to/file.ts` (a file) or `path/to/file.ts#symbolName` (a function/class/const).
-- **Edge kinds + confidence:** `imports` (file->file) and file-level `tests` are **exact**. `calls` (function->function), symbol-precise `tests`, and `wires` are **inferred** (the TS checker / runtime dispatch; never complete - Rice's theorem). Every answer carries this so an inferred link reads as "possible," never a false "safe."
-- **importance** = **code fan-in** — `dependedOnBy` with test edges excluded, derived live in `graph-core` (the single seam). `testFanIn` is surfaced beside it (`+N tests`) so coverage stays visible but never inflates the rank. Folding tests in conflated two questions; PageRank and other centralities were computed on the real graph and rejected (each adds opacity for a signal fan-in already gives).
+`changed/added/deleted` are counts; `changedFiles` carries at most 10 names; `reason` is set on a continuity break.
 
-Current scale: ~3,345 nodes, ~8,300 edges (imports ~2,000 / calls ~3,190 / tests ~3,110), 43 exported functions with no symbol test (17 with no test at all + 26 file-incidental).
+**Exit codes.** `0` answered; `1` usage or environment error (no tsconfig.json, no graph yet, git unavailable); `2` the id didn't resolve to exactly one node; `3` stale-graph refusal — the graph was built by different rules, rebuild first (`stats` and `open` are exempt, so a stale graph can still be inspected). On exit 3 nothing is written to stdout, even with `--json`.
 
----
+**Programmatic surface.** `import { SCHEMA_VERSION } from 'webway/schema'` for the graph contract (types + version), `'webway/graph-core'` for the traversal engine — the same code the CLI answers with.
 
-## 6. CLI reference (`query.ts`)
+**Discipline.** `blast` is a planning tool — run it before editing, not after every edit (your own in-progress edits don't change who the existing callers are). Before committing, run `webway impact` and the tests it names. `reconcile` at task boundaries, not per keystroke. Answers are bounded and ranked because unbounded transitive closure is unreadable: one hub file's raw closure measured ~7,600 tokens; bounded + ranked is ~400.
 
-`webway <cmd> <arg> [--depth N] [--cap N] [--json]`
+## How it stays honest
 
-| Command | Answers |
+- **Exact vs inferred.** `imports` and file-level `tests` edges come from module resolution: exact. `calls`, symbol-level `tests`, and hand-declared `wires` come from type-checker symbol resolution: inferred — a static call graph is necessarily incomplete (Rice's theorem), so these read as "possible", never as a certain "safe". Every answer carries the split.
+- **Tested tiers.** `symbol` — a test references the function by name. `file` — a test imports the file but never that symbol: incidental, not real coverage. `none` — no test touches the file. `untested` reports the last two separately instead of one flattering number.
+- **Code vs test fan-in.** `importance` = code fan-in, with test edges excluded; tests are tallied beside it (`+N tests`). Coverage stays visible but never inflates rank.
+- **The freshness gate, fail-closed, culprit named.** Every query recomputes the continuity key — a hash of the extractor sources, your `tsconfig.json` + `package.json`, the TypeScript version, and the schema version. A mismatch means the graph was built by different rules: refuse (exit 3) and name the culprit (e.g. `package.json changed (dependency bump?)`). Then it stat-sweeps every file the graph was built from, re-hashing only the ones whose mtime/size moved (the git-blob sha is the arbiter), and reports drift as a `LAGS` banner naming the files. The whole check is sub-second; reads never block on a rebuild.
+- **Snapshot + gate, not rebuild-per-edit.** Blast depends on call edges, and refreshing those is the type-checker pass — a full build measured ~10s on a 3,300-node repo. Rebuilding per save would pay that per edit; patching only imports would leave blast half-fresh while looking current. So: an accurate snapshot, an honest gate, deliberate rebuilds — `reconcile`, or keep it warm with `watch` or the git hooks (one or the other; both would double-build).
+
+## Files
+
+| file | role |
 |---|---|
-| `blast <id\|substr>` | Who breaks if you change this (transitive dependents, ranked, hop-bounded, exact vs inferred split) |
-| `deps <id\|substr>` | What this transitively needs |
-| `neighbours <id\|substr>` | Direct dependents + dependencies (1 hop, ranked) |
-| `path <fromId> <toId>` | A concrete dependency chain (the evidence a link is real) |
-| `node <id\|substr>` | Facts: file, line, tested, importance, degree |
-| `find <substr>` | List matching node ids |
-| `untested [module]` | Exported functions with no test |
-| `stats` | Graph summary (meta) |
-| `reconcile` | Full rebuild |
+| `src/build.ts` | the extractor: one TS-compiler pass over the target repo → writes `<root>/.webway/webway.json` + `webway.html` (atomic temp+rename) |
+| `src/query.ts` | the CLI: freshness gate, then every read verb plus `open`/`reconcile` (routes `init` to its own module) |
+| `src/graph-core.mjs` | pure shared traversal + ranking (blast/deps/ego/path/untested/resolve) — imported by the CLI and inlined into the viewer, so they can never disagree. The one `.mjs` among `.ts` is deliberate, not an inconsistency: plain JS with no build step, so the same file runs in Node and inlines into the offline viewer |
+| `src/schema.ts` | the graph contract (`GNode`/`GEdge`/`Graph`) + `SCHEMA_VERSION`, co-located |
+| `src/scc.ts` | Tarjan SCC over the dependency graph → the non-trivial cycles |
+| `src/inline-viewer.ts` | packages the offline viewer: inlines graph-core + the graph data into the template → `webway.html` |
+| `src/init.ts` | the one repo-writing verb: agent fragment into AGENTS.md/CLAUDE.md + `.gitignore` wiring (builds first if no graph) |
+| `src/manifest.ts` | the analysed-source boundary + per-file stamps (mtime/size/git-blob-sha) + the diff |
+| `src/continuity.ts` | the "built by the same rules?" key + per-part hashes for culprit naming |
+| `src/freshness.ts` | the gate: continuity check + manifest diff + the banner |
+| `src/root.ts` | which project: explicit arg → `$WEBWAY_ROOT` → nearest `tsconfig.json` walking up |
+| `src/runner.ts` | how entrypoints run: prebuilt `dist/*.js` under plain node when present, else the `.ts` source under tsx |
+| `src/watch.ts` | optional keep-warm watcher: debounced, single-flight, no-op-gated rebuilds |
+| `src/install-hooks.ts` | optional git hooks (`post-checkout`/`merge`/`rewrite`/`commit`) firing a detached rebuild |
+| `bin/webway.mjs` | the `webway` bin: dispatches verbs, prefers the `dist/` bundles |
+| `dist/` | prebuilt CJS bundles (`npm run bundle`) — shipped in the package, not committed |
+| `viewer/viewer-template.html` | the offline viewer source; `inline-viewer.ts` fills its graph-core + graph-data islands |
+| `test/` | a frozen fixture repo + `node:assert` suite (`webway test` / `npm test`) |
 
-Defaults: depth 3, cap 15. A substring resolves if unique, else prints a short pick-list. Output is terse keyed lines (token-cheap); `--json` for compact machine output. The freshness banner goes to **stderr** so it never pollutes `--json` stdout.
+In the repo you analyze: `.webway/webway.json` + `.webway/webway.html` (generated, gitignored) and two optional hand-kept sidecars at the repo root — `webway.annotations.json` (notes attached to nodes; shape in [`webway.annotations.example.json`](webway.annotations.example.json)) and `webway.wires.json` (runtime links the compiler can't see, e.g. queue producer → consumer). The sidecars are committable and PR-reviewable, and they're folded into the manifest, so editing one surfaces as a LAG until rebuild.
 
----
+## Caveats
 
-## 7. The viewer (`webway.html`)
+- `calls`, symbol-level `tests`, and `wires` edges are **inferred** — strong hints, not gospel (Rice's theorem). Always surfaced as such, never as a certain "safe".
+- The freshness fast-path trusts mtime+size and re-hashes movers; a content change that preserves *both* (rare: `cp -p`, `tar` restore, coarse-mtime filesystems) can slip the gate. Accepted risk; a `reconcile` always heals it.
+- "tested" means a test imports the file (file-level) or references the named symbol (symbol-level) — **not** runtime coverage.
+- `.webway/webway.html` inlines the full graph; on a very large codebase it gets big. It stays gitignored — regenerate, don't commit.
 
-Open in a browser - one self-contained file, lib + data inlined, no server, no network.
+## Where it sits
 
-- **Map (landing):** a recursive treemap (canvas). Every file is a box, nested by folder, **sized by blast-rank** (sqrt-compressed so the long tail stays legible), colored **teal = tested / amber = untested** (a CVD-safe blue-orange pair; untested also carries a corner wedge so the signal survives grayscale / colour-blindness). No edges, so it can't hairball. Click a folder to drill; click a file for its Focus.
-- **Focus:** click a file/function -> a small ego diagram: what it depends on (left) -> the node (centre) -> what *code* breaks if you change it (right; tests are tallied separately, not drawn). High-degree hubs show the top ~14 per side + a "+N more" marker. Inferred call-links dashed.
-- **Search** jumps to a node's Focus; **`#focus=<id>`** deep-links (shareable, survives reload + Back); **Esc** steps back.
+madge and dependency-cruiser walk the same import graph and are strong at what they aim for — CI-enforceable dependency rules and cycle detection — but they are not test-aware (no answer to "which tests do I run"), don't label exact vs inferred, and have no freshness contract on a saved graph. MCP code-graph servers expose a graph database the agent composes queries against; webway instead pre-composes the change-loop answers (blast, impact, tests) into single token-cheap calls and refuses to answer stale. If you want lint-style dependency rules, run dependency-cruiser alongside — webway's job is the change loop.
 
----
+## License
 
-## 8. Freshness / change-tracking (how it stays current)
-
-The graph is a **snapshot**. The system guarantees the AI is **never silently served a stale answer**, without rebuilding on every edit.
-
-**On every query, before answering, the gate (`freshness.checkFreshness`) does two checks:**
-1. **Continuity:** recompute `continuityKey` (a hash of the extractor source + `tsconfig.json` + `package.json` + TS version + schema). If it differs from the one in the graph, the graph was built by **different rules** -> `query.ts` **refuses** (exit 3) and tells you to rebuild. Fail-closed.
-2. **Content drift:** `diffManifest` stats every file in the manifest (cheap), re-hashes only the ones whose mtime/size moved (the sha is the arbiter), and reports changed / added / deleted.
-
-Then it prints a one-line banner to stderr (`# webway fresh` or `LAGS (N changed): all their edges may be stale until reconcile`) and answers. The check is a stat-sweep (~tens of ms), never a rebuild - so **reads never block**.
-
-**Why it doesn't auto-rewrite on every change (important):** blast radius depends on the **call edges**, and refreshing those is the ~3s TS-checker pass (a full rebuild is ~9s - measured). Auto-rewriting on every save would be ~9s per edit - the exact per-change blowup we want to avoid. A cheap sub-ms patch would only refresh *imports*, leaving blast misleadingly half-fresh. So the design keeps an accurate snapshot + an honest gate + deliberate rebuilds, instead of churning.
-
-**Refresh triggers:**
-- `reconcile` (= full rebuild) on demand, or at task boundaries.
-- **The watcher** (optional): `webway watch` keeps the graph warm while you edit. It watches your project's source via `fs.watch` (recursive, zero new deps), **debounces** (rebuilds ~600ms after edits *settle*, with an ~8s max-wait ceiling so a sustained burst still flushes), coalesces the 4-12 events one atomic save emits, and runs the existing `diffManifest` before each rebuild so a no-op / generated-file save rebuilds **nothing**. **Single-flight**: at most one build at a time plus one trailing rebuild - never a build storm. AI-session-safe by construction: background, atomic write (a reader never sees a partial graph), debounced, touches only `webway.json` / `.html`. **Optional + non-load-bearing** - the freshness gate is still the correctness floor without it; the watcher just removes the LAGS window during active editing.
-- **Git hooks** (optional): `install-hooks.ts` writes scripts into your project's `.git/hooks/` (`post-checkout`, `post-merge`, `post-rewrite`, `post-commit`) that fire a **detached background** reconcile after branch-switch / pull / rebase. Git hooks are git's built-in `.git/hooks/` mechanism - local to the clone, never committed, never shipped. The installer won't clobber a non-webway hook. **Not auto-installed** - run it yourself if you want them.
-- **Use the watcher OR the git hooks, not both** - both fire full rebuilds, so a `git checkout` with both installed would trigger two ~12s builds (the atomic writes keep them safe, just wasteful).
-
-**Usage discipline (matters for AI sessions):** blast is a *planning* tool. Check it up front to scope a change; don't re-check after every edit (your own in-progress edits don't change what the existing callers are). Reconcile at task boundaries, not per-keystroke. This keeps multi-file work from compounding.
-
----
-
-## 9. Design decisions + rationale
-
-The viewer and freshness designs each came from cited research (kept as internal design notes). Key conclusions:
-
-- **Never render the whole graph.** A ~3,300-node node-link view is a hairball regardless of layout (Cytoscape maintainers, verified). The fix is *reduction/representation*, not layout: a treemap (no edges) for orientation + a focused ego-graph for impact.
-- **The AI must not get a picture** - it gets a pre-assembled, ranked, hop-bounded, confidence-tagged answer. The old unbounded blast dumped ~7,600 tokens for one hub file; bounded+ranked is ~400. Transitive closure is mostly non-actionable (Semgrep: ~2% reachable), so we bound + rank by hops.
-- **Call graphs are inferred and incomplete** (Rice's theorem) - so flag exact vs inferred everywhere; bias to recall, rank precision at query time.
-- **You can't cheaply keep blast live** - the call tier is the ~3s checker; that drove the snapshot+gate design in section 8.
-- **Decided against:** a sub-millisecond incremental graph patch. It only freshens imports (not blast), carries real drift risk, and the full reconcile is the single drift-free writer. Not worth it.
-
----
-
-## 10. Current state
-
-**Built + verified:**
-- AI face (`graph-core` + `query.ts`): bounded/ranked/honest lookups. CLI validated; a fixture regression suite (`webway test`) pins the extraction + gate invariants.
-- Human face (`webway.html`): recursive treemap Map + Focus ego-graph, CVD-safe encoding, deep-linking. Verified by rendering in headless Chrome (hit-testing, deep-link round-trip, ego truncation, Esc all checked).
-- Change-tracking (section 8): manifest + continuity + gate + fail-closed + reconcile + atomic writes + optional watcher + optional hook installer. Verified by adversarial review; corrupt/incompatible graphs fail closed.
-
----
-
-## 11. Caveats / honesty
-
-- `calls` and symbol-precise `tests` edges are **inferred** - strong hints, not gospel (Rice's theorem). Always surfaced as such, never as a certain "safe".
-- The freshness fast-path trusts mtime+size and re-hashes movers; a content change that preserves *both* mtime and size (rare: `cp -p`, `tar` restore, coarse-mtime FS) can slip the gate. Accepted risk; a `reconcile` always heals it.
-- "tested" means a test imports the file (file-level) or exercises the named symbol (symbol-level) — **not** runtime coverage.
-- The viewer ships the full graph inlined (one self-contained file); on a very large codebase that HTML can get big. It stays gitignored — regenerate, don't commit it.
+MIT — see [LICENSE](LICENSE). The name is the Aeldari Webway: the hidden network of paths linking everything.

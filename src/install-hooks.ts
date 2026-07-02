@@ -1,22 +1,24 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { resolveRoot } from './root'
+import { scriptCommand } from './runner'
 
 // Optional: install host-side git hooks that refresh the graph after structural jumps
 // (branch switch, pull, rebase, amend). Detached so git never waits. The freshness gate
 // is the real guarantee; these just keep it warm. Hooks live in <root>/.git/hooks, which is
 // local to the clone and never shipped. Run: npx tsx <tool>/install-hooks.ts [project-root]
 
-const HERE = __dirname
 const ROOT = resolveRoot(process.argv[2])
 const hooksDir = path.join(ROOT, '.git', 'hooks')
-const tsxBin = path.join(ROOT, 'node_modules', '.bin', 'tsx')
-const buildTs = path.join(HERE, 'build.ts')
 const MARKER = '# webway auto-reconcile'
+
+// webway's own runner (dist/build.js under node, else the .ts under our own tsx) — never the project's tsx.
+// The hook runs with cwd = repo root and build.ts resolves that root itself, so no argument is needed.
+const buildCmd = scriptCommand('build').map((p) => '"' + p + '"').join(' ')
 
 const body = `#!/bin/sh
 ${MARKER} (host-only dev tooling; never shipped). Detached so git does not wait.
-( "${tsxBin}" "${buildTs}" >/dev/null 2>&1 & ) >/dev/null 2>&1
+( ${buildCmd} >/dev/null 2>&1 & )
 exit 0
 `
 

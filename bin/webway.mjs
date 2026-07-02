@@ -17,6 +17,8 @@ const HELP = `webway — honest blast-radius for a TypeScript codebase
 
   webway build [root]          build / refresh the graph (root defaults to the nearest tsconfig.json)
   webway blast <id|substr>     who breaks if you change this (ranked, hop-bounded, exact vs inferred)
+  webway tests <id|substr>     which test files exercise this, transitively (run these before/after changing it)
+  webway impact [--staged|--since <ref>]  union blast of the diff (default: everything changed since the graph was built) + tests to run
   webway deps <id|substr>      what this transitively needs
   webway neighbours <id>       direct dependents + dependencies
   webway path <from> <to>      a concrete dependency chain (the evidence a link is real)
@@ -25,10 +27,11 @@ const HELP = `webway — honest blast-radius for a TypeScript codebase
   webway untested [module]     exported functions with no symbol test
   webway cycles                dependency cycles (non-trivial SCCs)
   webway stats                 graph summary
+  webway init                  build + wire this repo (agent fragment into AGENTS.md/CLAUDE.md, .gitignore)
   webway reconcile             full rebuild
   webway watch                 keep the graph warm in the background (debounced, single-flight)
   webway install-hooks [root]  git hooks that refresh after branch switch / pull / rebase
-  webway open                  open the treemap viewer (webway.html) in your browser
+  webway open                  open the treemap viewer (from this project's .webway/)
   webway test                  run the fixture regression suite
 
 Flags for the query verbs: [--depth N] [--cap N] [--json].`
@@ -38,27 +41,24 @@ if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
   process.exit(0)
 }
 
-if (cmd === 'open') {
-  const html = path.join(TOOL, 'webway.html')
-  if (!existsSync(html)) {
-    process.stderr.write('No webway.html yet — run `webway build` first.\n')
-    process.exit(1)
-  }
-  const opener = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open'
-  const r = spawnSync(opener, [html], { stdio: 'ignore', shell: process.platform === 'win32' })
-  if (r.error) process.stdout.write(html + '\n') // headless / no opener: just print the path
-  process.exit(0)
-}
-
 // tsx is webway's own dependency; fall back to `npx tsx` if it isn't resolvable locally.
 const localTsx = path.join(TOOL, 'node_modules', '.bin', 'tsx')
 const runner = existsSync(localTsx) ? localTsx : 'npx'
 const runnerPrefix = existsSync(localTsx) ? [] : ['tsx']
 
-const SCRIPTS = { build: 'build.ts', watch: 'watch.ts', 'install-hooks': 'install-hooks.ts', test: 'test/run.ts' }
+const SCRIPTS = { build: 'src/build.ts', watch: 'src/watch.ts', 'install-hooks': 'src/install-hooks.ts', test: 'test/run.ts' }
 const ownScript = Object.prototype.hasOwnProperty.call(SCRIPTS, cmd) // own-property guard: `webway toString` etc. must not resolve an inherited prototype member
-const script = ownScript ? SCRIPTS[cmd] : 'query.ts'
+const script = ownScript ? SCRIPTS[cmd] : 'src/query.ts'
 const scriptArgs = ownScript ? argv.slice(1) : argv
+
+// Prefer the prebuilt CJS bundle (published install) so the CLI runs plain node with no per-call transpile.
+// dist is flat, so strip both the src/ dir and the .ts ext: 'src/query.ts' -> 'query'. test stays dev-only.
+const base = script === 'test/run.ts' ? null : path.basename(script, '.ts')
+const distJs = base ? path.join(TOOL, 'dist', base + '.js') : null
+if (distJs && existsSync(distJs)) {
+  const d = spawnSync(process.execPath, [distJs, ...scriptArgs], { stdio: 'inherit' })
+  process.exit(d.status ?? 1)
+}
 
 const r = spawnSync(runner, [...runnerPrefix, path.join(TOOL, script), ...scriptArgs], { stdio: 'inherit' })
 process.exit(r.status ?? 1)

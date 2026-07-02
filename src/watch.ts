@@ -3,6 +3,7 @@ import * as path from 'node:path'
 import { spawn } from 'node:child_process'
 import { diffManifest, isIgnoredSource, SOURCE_EXTS, type Manifest } from './manifest'
 import { resolveRoot } from './root'
+import { scriptCommand } from './runner'
 
 // Optional keep-warm watcher: rebuild the graph in the background a beat after source edits SETTLE, so the
 // AI never has to think about `reconcile`. It is deliberately NON-load-bearing — the query-time freshness
@@ -20,11 +21,11 @@ import { resolveRoot } from './root'
 // Use the watcher OR the git hooks (install-hooks.ts), not both — both fire full rebuilds, so together they
 // double-build on every git operation.
 
-const HERE = __dirname
-const buildTs = path.join(HERE, 'build.ts')
-const graphPath = path.join(HERE, 'webway.json')
+const ROOT = resolveRoot(process.argv[2])
+const graphPath = path.join(ROOT, '.webway', 'webway.json')
+const buildCmd = scriptCommand('build') // resolved once — dist/build.js under node, else the .ts under our own tsx
 
-// Watch the SAME tree the current graph was built against (meta.root); resolve fresh only on a first run.
+// A graph built for another tree is not ours to keep warm — refuse rather than watch the wrong project.
 const readGraphRoot = (): string | null => {
   try {
     const r = JSON.parse(fs.readFileSync(graphPath, 'utf8'))?.meta?.root
@@ -33,13 +34,19 @@ const readGraphRoot = (): string | null => {
     return null
   }
 }
-const ROOT = readGraphRoot() ?? resolveRoot()
-const tsxBin = path.join(ROOT, 'node_modules', '.bin', 'tsx')
 
 const QUIET_MS = 600 // rebuild this long after the LAST edit (>> a multi-event atomic-save burst, << a build)
 const MAX_WAIT_MS = 8000 // ...but never wait longer than this from the FIRST pending edit (sustained bursts still flush)
 
 const log = (s: string): void => { process.stderr.write('# webway watch ' + s + '\n') }
+
+if (fs.existsSync(graphPath)) {
+  const thatRoot = readGraphRoot()
+  if (thatRoot && thatRoot !== ROOT) {
+    log('graph at ' + graphPath + ' was built for ' + thatRoot + ' — rebuild here first (webway build), or run watch from that project')
+    process.exit(1)
+  }
+}
 
 const loadManifest = (): Manifest => {
   try {
@@ -70,7 +77,7 @@ const fire = (): void => {
   log('rebuilding (' + diff.changed.length + ' changed, ' + diff.added.length + ' added, ' + diff.deleted.length + ' deleted)...')
   const started = Date.now()
 
-  const child = spawn(tsxBin, [buildTs, ROOT], { stdio: 'ignore' })
+  const child = spawn(buildCmd[0]!, [...buildCmd.slice(1), ROOT], { stdio: 'ignore' })
   child.on('exit', (code) => {
     building = false
     if (code === 0) {
@@ -102,10 +109,6 @@ const wakesOn = (filename: string | null): boolean => {
   return !isIgnoredSource(rel) && SOURCE_EXTS.some((e) => rel.endsWith(e))
 }
 
-if (!fs.existsSync(tsxBin)) {
-  log('tsx not found at ' + tsxBin + ' — install dependencies in your project')
-  process.exit(1)
-}
 if (!fs.existsSync(graphPath)) {
   log('no graph yet — building initial...')
   firstPendingAt = Date.now() - MAX_WAIT_MS // force an immediate first build

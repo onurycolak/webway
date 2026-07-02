@@ -1,0 +1,1187 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>webway</title>
+    <style>
+      /* ---------- design tokens ----------
+         Chrome (UI) colors and DATA colors are deliberately separate vocabularies: indigo marks
+         interactive chrome, teal/amber are reserved for the tested/untested encoding so the data
+         reading is never contaminated by UI accents. The dark teal/amber pair is the CVD-safe,
+         luminance-rebalanced calibration from the 2026-06-26 render-verified pass — do not drift it. */
+      :root {
+        --bg: #0a0d13; --stage: #0d1118; --panel: #10141d; --panel-2: #151b26; --panel-3: #1a2231;
+        --line: rgba(148,163,184,.09); --line-2: rgba(148,163,184,.22);
+        --text: #e2e8f0; --text-2: #94a3b8; --text-3: #5b6b81;
+        --accent: #818cf8; --accent-soft: rgba(129,140,248,.14); --ring: #a5b4fc;
+        --tested: #49b3c2; --tested-bg: #173a45; --untested: #f0a23a; --untested-bg: #3a2710;
+        --ok: #4ade80; --warn: #f0a23a; --bad: #f87171;
+        --shadow: 0 12px 40px rgba(0,0,0,.5), 0 2px 8px rgba(0,0,0,.4);
+        --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+        --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, monospace;
+      }
+      [data-theme="light"] {
+        --bg: #f4f6fa; --stage: #eef1f6; --panel: #ffffff; --panel-2: #f1f4f9; --panel-3: #e8edf5;
+        --line: rgba(15,23,42,.08); --line-2: rgba(15,23,42,.22);
+        --text: #0f172a; --text-2: #475569; --text-3: #8b99ad;
+        --accent: #4f46e5; --accent-soft: rgba(79,70,229,.10); --ring: #6366f1;
+        --tested: #157f8d; --tested-bg: #d9edf0; --untested: #b45309; --untested-bg: #fbe9cf;
+        --ok: #16a34a; --warn: #b45309; --bad: #dc2626;
+        --shadow: 0 12px 40px rgba(15,23,42,.14), 0 2px 8px rgba(15,23,42,.08);
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; overflow: hidden; }
+      body { background: var(--bg); color: var(--text); font: 13px/1.5 var(--sans);
+        -webkit-font-smoothing: antialiased; }
+      button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
+      :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 4px; }
+      .num { font-variant-numeric: tabular-nums; }
+
+      /* mode switch is instant by design — the canvas zoom is the motion; a grid transition would clip
+         right-aligned panel content mid-flight */
+      #app { display: grid; height: 100vh; grid-template-columns: 264px minmax(0,1fr) 0px; }
+      body[data-mode="focus"] #app { grid-template-columns: 264px minmax(0,1fr) 372px; }
+
+      /* ---------- rail ---------- */
+      #rail { background: var(--panel); border-right: 1px solid var(--line); display: flex;
+        flex-direction: column; min-height: 0; user-select: none; }
+      #rail section { padding: 14px 16px; border-bottom: 1px solid var(--line); }
+      .brand { display: flex; align-items: baseline; gap: 8px; }
+      .brand b { font-size: 15px; letter-spacing: .2px; }
+      .brand b::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 2px;
+        background: var(--accent); margin-right: 8px; transform: rotate(45deg); }
+      .brand span { color: var(--text-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #fresh { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); margin-top: 10px; }
+      #fresh .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+      #buildmeta { font-size: 11px; color: var(--text-3); margin-top: 4px; }
+      .bignum { font-size: 30px; font-weight: 650; letter-spacing: -.5px; line-height: 1.1; }
+      .bignum.risky { color: var(--untested); }
+      .statlabel { font-size: 11px; color: var(--text-2); text-transform: uppercase; letter-spacing: .7px; margin-top: 2px; }
+      .statsub { font-size: 11px; color: var(--text-3); margin-top: 4px; }
+      .statrow { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; font-size: 12px; color: var(--text-2); }
+      .statrow b { color: var(--text); font-weight: 570; }
+      .statrow.link { cursor: pointer; border-radius: 6px; margin: 0 -6px; padding: 4px 6px; }
+      .statrow.link:hover { background: var(--accent-soft); color: var(--text); }
+      .statrow.link b { color: var(--accent); }
+      #rail h4 { margin: 0 0 8px; font-size: 10.5px; color: var(--text-3); text-transform: uppercase; letter-spacing: .9px; font-weight: 600; }
+      .hub { display: flex; gap: 10px; align-items: center; width: 100%; text-align: left; padding: 3.5px 6px;
+        margin: 0 -6px; border-radius: 6px; font-size: 12px; }
+      .hub:hover { background: var(--accent-soft); }
+      .hub .imp { width: 30px; text-align: right; color: var(--text-3); flex: none; font-size: 11px; }
+      .hub .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+      .hub .risk { width: 7px; height: 7px; flex: none; border-radius: 2px; }
+      #legend { margin-top: auto; }
+      .lg { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-2); padding: 2.5px 0; }
+      .sw { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+      #railfoot { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); border-bottom: none !important; }
+      .ghostbtn { flex: 1; display: flex; align-items: center; justify-content: center; gap: 7px;
+        border: 1px solid var(--line-2); border-radius: 8px; padding: 7px 10px; font-size: 12px; color: var(--text-2); }
+      .ghostbtn:hover { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+
+      /* ---------- main / topbar ---------- */
+      #main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--stage); }
+      #topbar { display: flex; align-items: center; gap: 14px; padding: 10px 18px;
+        border-bottom: 1px solid var(--line); background: var(--panel); }
+      #crumb { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-3);
+        overflow: hidden; white-space: nowrap; min-width: 0; flex: 1; }
+      #crumb a { color: var(--text-2); cursor: pointer; text-decoration: none; padding: 2px 4px; border-radius: 4px; }
+      #crumb a:hover { color: var(--accent); background: var(--accent-soft); }
+      #crumb .here { color: var(--text); font-weight: 570; }
+      #crumb .sep { color: var(--text-3); opacity: .5; }
+      #searchwrap { position: relative; width: 320px; flex: none; }
+      #search { width: 100%; background: var(--panel-2); border: 1px solid var(--line-2); color: var(--text);
+        border-radius: 8px; padding: 7px 12px 7px 30px; font: 12.5px var(--sans); outline: none; }
+      #search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+      #searchwrap::before { content: '⌕'; position: absolute; left: 10px; top: 6px; color: var(--text-3); font-size: 14px; }
+      #searchkey { position: absolute; right: 9px; top: 7px; font: 10.5px var(--mono); color: var(--text-3);
+        border: 1px solid var(--line-2); border-radius: 4px; padding: 0 5px; line-height: 16px; }
+      #searchlist { position: absolute; top: calc(100% + 6px); left: 0; right: 0; background: var(--panel);
+        border: 1px solid var(--line-2); border-radius: 10px; box-shadow: var(--shadow); z-index: 40;
+        max-height: 380px; overflow-y: auto; display: none; padding: 5px; }
+      .srow { display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-radius: 7px; cursor: pointer; }
+      .srow.active { background: var(--accent-soft); }
+      .srow .tdot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+      .srow .body { min-width: 0; flex: 1; }
+      .srow .nm { display: block; font-size: 12.5px; font-weight: 570; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .srow .pth { display: block; font: 10.5px var(--mono); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .srow .imp { color: var(--text-3); font-size: 11px; flex: none; }
+
+      /* ---------- stage ---------- */
+      #stage { position: relative; flex: 1; min-height: 0; }
+      #tm { position: absolute; inset: 0; display: block; cursor: default; }
+      #wire { position: absolute; inset: 0; display: none; }
+      #ego { position: absolute; inset: 0; display: none; }
+      body[data-mode="focus"] #tm, body[data-mode="wiring"] #tm { display: none; }
+      body[data-mode="focus"] #ego { display: block; }
+      body[data-mode="wiring"] #wire { display: block; }
+      #lens { display: flex; gap: 2px; background: var(--panel-2); border: 1px solid var(--line-2);
+        border-radius: 8px; padding: 2px; flex: none; }
+      #lens button { padding: 4px 12px; border-radius: 6px; font-size: 12px; color: var(--text-2); }
+      #lens button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+      #lens button:hover { color: var(--text); }
+      #hovercard { position: absolute; pointer-events: none; display: none; z-index: 30; max-width: 360px;
+        background: var(--panel); border: 1px solid var(--line-2); border-radius: 10px; box-shadow: var(--shadow);
+        padding: 9px 12px; }
+      #hovercard .pth { font: 10.5px var(--mono); color: var(--text-2); word-break: break-all; }
+      #hovercard .nm { font-size: 13px; font-weight: 600; margin-bottom: 2px; }
+      #hovercard .meta { display: flex; gap: 8px; align-items: center; margin-top: 6px; font-size: 11px; color: var(--text-2); }
+
+      .chip { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 600;
+        padding: 2px 8px; border-radius: 20px; letter-spacing: .3px; }
+      .chip.kind { background: var(--accent-soft); color: var(--accent); text-transform: uppercase; }
+      .chip.ok { background: var(--tested-bg); color: var(--tested); }
+      .chip.bad { background: var(--untested-bg); color: var(--untested); }
+      .chip.note { background: var(--panel-3); color: var(--text-2); font-weight: 500; }
+
+      /* ---------- detail panel ---------- */
+      #detail { background: var(--panel); border-left: 1px solid var(--line); overflow: hidden auto; min-width: 0; }
+      #detail .inner { padding: 16px 18px; width: 372px; }
+      #detail .head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+      #detail .name { font-size: 16px; font-weight: 650; margin: 9px 0 3px; word-break: break-word; letter-spacing: -.2px; }
+      #detail .file { font: 11px var(--mono); color: var(--text-2); word-break: break-all; margin-bottom: 6px; }
+      .metric { display: flex; justify-content: space-between; align-items: baseline; padding: 8px 0; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--text-2); }
+      .metric b { font-size: 15px; color: var(--text); font-weight: 620; }
+      .metric b.impact { color: var(--bad); } .metric b.dep { color: var(--ok); }
+      .metric .sub { color: var(--text-3); font-size: 11px; margin-left: 6px; }
+      #detail h3 { font-size: 10.5px; color: var(--text-3); margin: 16px 0 6px; text-transform: uppercase; letter-spacing: .9px; }
+      .lrow { display: flex; gap: 9px; align-items: center; width: 100%; text-align: left; padding: 4px 7px;
+        margin: 0 -7px; border-radius: 6px; font-size: 12px; }
+      .lrow:hover { background: var(--accent-soft); }
+      .lrow .imp { width: 30px; text-align: right; color: var(--text-3); flex: none; font-size: 11px; }
+      .lrow .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); min-width: 0; text-align: left; }
+      .lrow .k { color: var(--text-3); font-size: 10px; flex: none; margin-left: auto; }
+      .lrow .k.inferred { color: var(--warn); }
+      .more { color: var(--text-3); font-size: 11px; padding: 4px 0; }
+      .annrow { display: flex; gap: 8px; font-size: 12px; padding: 3px 0; }
+      .annrow .k { color: var(--text-3); flex: none; min-width: 64px; }
+      .annrow .v { color: var(--text); word-break: break-word; }
+
+      /* ---------- overlay panels (cycles / help) ---------- */
+      #overlay { position: fixed; inset: 0; background: rgba(4,6,10,.55); backdrop-filter: blur(2px);
+        display: none; z-index: 50; align-items: center; justify-content: center; }
+      #overlay.open { display: flex; }
+      #overlay .card { width: min(640px, calc(100vw - 80px)); max-height: 76vh; overflow-y: auto;
+        background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: var(--shadow); padding: 20px 22px; }
+      #overlay .card h2 { margin: 0 0 4px; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+      #overlay .card .sub { color: var(--text-2); font-size: 12px; margin-bottom: 14px; }
+      #overlay .x { color: var(--text-3); font-size: 16px; padding: 2px 8px; border-radius: 6px; }
+      #overlay .x:hover { color: var(--text); background: var(--panel-2); }
+      .cyc { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; }
+      .cyc h5 { margin: 0 0 6px; font-size: 12px; color: var(--warn); font-weight: 600; }
+      .cyc button { display: block; width: 100%; text-align: left; font: 11px var(--mono); color: var(--text-2);
+        padding: 2.5px 6px; margin: 0 -6px; border-radius: 5px; }
+      .cyc button:hover { background: var(--accent-soft); color: var(--text); }
+      #overlay .help p { color: var(--text-2); font-size: 12.5px; line-height: 1.7; }
+      #overlay .help b { color: var(--text); }
+      #overlay .help code { background: var(--panel-2); border-radius: 4px; padding: 1px 5px; font: 11px var(--mono); }
+      kbd { background: var(--panel-2); border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 5px;
+        padding: 0 6px; font: 10.5px var(--mono); }
+
+      /* ---------- ego svg ---------- */
+      #ego text { font-family: var(--sans); }
+      #ego .pill rect { fill: var(--panel-2); stroke: var(--line-2); }
+      #ego .pill:hover rect { stroke: var(--accent); }
+      #ego .pill { cursor: pointer; }
+      #ego .pill.ghost { cursor: default; }
+      #ego .pill.ghost rect { fill: none; stroke: var(--line-2); stroke-dasharray: 4 4; }
+    </style>
+  </head>
+  <body data-mode="map">
+    <div id="app">
+      <aside id="rail">
+        <section>
+          <div class="brand"><b>webway</b><span id="repo"></span></div>
+          <div id="fresh"><span class="dot"></span><span id="freshtext"></span></div>
+          <div id="buildmeta" class="num"></div>
+        </section>
+        <section>
+          <div class="bignum num risky" id="untestedN"></div>
+          <div class="statlabel">untested exports</div>
+          <div class="statsub num" id="untestedSub"></div>
+        </section>
+        <section>
+          <div class="statrow"><span>files</span><b class="num" id="stFiles"></b></div>
+          <div class="statrow"><span>symbols</span><b class="num" id="stSyms"></b></div>
+          <div class="statrow"><span>edges</span><b class="num" id="stEdges"></b></div>
+          <div class="statrow link" id="cyclesRow" role="button" tabindex="0"><span>dependency cycles</span><b class="num" id="stCycles"></b></div>
+        </section>
+        <section id="hubsec">
+          <h4>top hubs · blast rank</h4>
+          <div id="hubs"></div>
+        </section>
+        <section id="legend">
+          <div class="lg"><span class="sw" style="background:var(--tested-bg);border:1px solid var(--tested)"></span> tested (a test reaches it)</div>
+          <div class="lg"><span class="sw" style="background:var(--untested-bg);border:1px solid var(--untested)"></span> untested <span style="color:var(--untested);font-weight:700">◤</span></div>
+          <div class="lg"><span class="sw" style="background:transparent"></span> size = blast rank</div>
+        </section>
+        <div id="railfoot">
+          <button class="ghostbtn" id="themeBtn" aria-label="toggle theme"></button>
+          <button class="ghostbtn" id="helpBtn" aria-label="help">?</button>
+        </div>
+      </aside>
+
+      <div id="main">
+        <div id="topbar">
+          <div id="lens" role="tablist">
+            <button data-lens="map" role="tab">Map</button>
+            <button data-lens="wiring" role="tab">Wiring</button>
+          </div>
+          <div id="crumb"></div>
+          <div id="searchwrap">
+            <input id="search" placeholder="jump to a file or symbol…" autocomplete="off" spellcheck="false" />
+            <span id="searchkey">/</span>
+            <div id="searchlist" role="listbox"></div>
+          </div>
+        </div>
+        <div id="stage">
+          <canvas id="tm"></canvas>
+          <canvas id="wire" aria-label="import wiring diagram"></canvas>
+          <svg id="ego" role="img" aria-label="dependency focus diagram"></svg>
+          <div id="hovercard"></div>
+        </div>
+      </div>
+
+      <aside id="detail"><div class="inner" id="detailInner"></div></aside>
+    </div>
+
+    <div id="overlay" role="dialog" aria-modal="true"><div class="card" id="overlayCard"></div></div>
+
+    <script id="graph-data" type="application/json">/*__GRAPH_DATA__*/</script>
+    <script>/*__GRAPH_CORE__*/</script>
+    <script>
+      'use strict'
+      const GRAPH = JSON.parse(document.getElementById('graph-data').textContent)
+      const ix = indexGraph(GRAPH)
+      const META = GRAPH.meta || {}
+
+      // HTML-escape any GRAPH-derived string before it touches innerHTML — file names are attacker-controlled
+      // when webway is pointed at an untrusted repo. No regex (project rule). SVG text goes via textContent.
+      const esc = (s) => String(s).split('&').join('&amp;').split('<').join('&lt;').split('>').join('&gt;').split('"').join('&quot;').split("'").join('&#39;')
+      const $ = (id) => document.getElementById(id)
+      const fmt = (n) => (typeof n === 'number' ? n.toLocaleString('en-US') : String(n))
+
+      const REPO = ((META.root || '') + '').split('/').filter(Boolean).pop() || 'project'
+      document.title = 'webway · ' + REPO
+      $('repo').textContent = '· ' + REPO
+
+      // ---------- theme ----------
+      const themeBtn = $('themeBtn')
+      const applyTheme = (t) => {
+        document.documentElement.dataset.theme = t
+        themeBtn.textContent = t === 'dark' ? '☾ dark' : '☀ light'
+        try { localStorage.setItem('webway-theme', t) } catch {}
+        refreshCanvasColors()
+        if (mode === 'map') drawTreemap()
+        else if (mode === 'wiring') { wirePrerender(); drawWiring() }
+        else if (focusId) renderEgo(focusId)
+      }
+      themeBtn.addEventListener('click', () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'))
+
+      // ---------- rail: freshness + stats + hubs ----------
+      const ageOf = (iso) => {
+        const ms = Date.now() - Date.parse(iso)
+        if (!(ms >= 0)) return { label: 'unknown age', tone: 'var(--text-3)' }
+        const m = Math.floor(ms / 60000), h = Math.floor(m / 60), d = Math.floor(h / 24)
+        const label = d > 0 ? d + 'd ago' : h > 0 ? h + 'h ago' : m > 0 ? m + 'm ago' : 'just now'
+        const tone = d >= 7 ? 'var(--bad)' : d >= 1 ? 'var(--warn)' : 'var(--ok)'
+        return { label, tone }
+      }
+      const age = ageOf(META.builtAt || '')
+      $('fresh').querySelector('.dot').style.background = age.tone
+      $('freshtext').textContent = 'built ' + age.label
+      $('fresh').title = 'Snapshot age. Only the CLI gate knows true staleness — `webway reconcile` refreshes.'
+      $('buildmeta').textContent = fmt(META.nodeCount) + ' nodes · ' + fmt(META.edgeCount) + ' edges · TS ' + (META.tsVersion || '?') + ' · schema v' + (META.schemaVersion || '?')
+
+      // NB: graph-core's exports (untested, blast, ego, …) are inlined into this same scope — avoid their names
+      const unTotal = META.untestedExportedFunctions || 0
+      const unWeak = META.weaklyTestedExportedFunctions || 0
+      $('untestedN').textContent = fmt(unTotal)
+      $('untestedSub').textContent = fmt(unTotal - unWeak) + ' with no test · ' + fmt(unWeak) + ' file-incidental'
+      $('stFiles').textContent = fmt(META.fileCount)
+      $('stSyms').textContent = fmt(META.symbolCount)
+      $('stEdges').textContent = fmt(META.edgeCount)
+      const CYCLES = META.cycles || []
+      $('stCycles').textContent = fmt(CYCLES.length)
+
+      const hubsEl = $('hubs')
+      const hubNodes = GRAPH.nodes.filter((n) => n.kind === 'file').map((n) => ({ n, imp: importance(ix, n.id) }))
+        .sort((a, b) => b.imp - a.imp).slice(0, 8)
+      for (const h of hubNodes) {
+        const b = document.createElement('button')
+        b.className = 'hub'
+        b.title = h.n.file
+        b.innerHTML = '<span class="imp num">' + h.imp + '</span><span class="nm">' + esc(h.n.name) + '</span>'
+          + '<span class="risk" style="background:' + (h.n.testedHow === 'none' ? 'var(--untested)' : 'var(--tested)') + '"></span>'
+        b.addEventListener('click', () => focusOn(h.n.id))
+        hubsEl.appendChild(b)
+      }
+
+      // ---------- tree ----------
+      const buildTree = () => {
+        const root = { name: REPO, path: '', children: new Map(), isLeaf: false, value: 0 }
+        for (const n of GRAPH.nodes) {
+          if (n.kind !== 'file') continue
+          const parts = n.file.split('/')
+          let cur = root
+          for (let i = 0; i < parts.length - 1; i++) {
+            const seg = parts[i]
+            if (!cur.children.has(seg)) cur.children.set(seg, { name: seg, path: (cur.path ? cur.path + '/' : '') + seg, children: new Map(), isLeaf: false, value: 0 })
+            cur = cur.children.get(seg)
+          }
+          const fname = parts[parts.length - 1]
+          const rank = importance(ix, n.id)
+          // sqrt-compressed AREA keeps the long tail legible; exact rank preserved for the hovercard.
+          cur.children.set(fname, { name: fname, path: n.file, children: new Map(), isLeaf: true, fileId: n.id, rank, value: 1 + Math.sqrt(rank), tested: n.testedHow, tfi: testFanIn(ix, n.id) })
+        }
+        const calc = (node) => { if (node.isLeaf) return node.value; let s = 0; for (const c of node.children.values()) s += calc(c); node.value = Math.max(s, 1); return node.value }
+        calc(root)
+        return root
+      }
+      const TREE = buildTree()
+      const linkParents = (node) => { for (const c of node.children.values()) { c.parent = node; linkParents(c) } }
+      linkParents(TREE)
+      const kids = (node) => [...node.children.values()].sort((a, b) => b.value - a.value)
+      const leafCount = (node) => { if (node.isLeaf) return 1; let s = 0; for (const c of node.children.values()) s += leafCount(c); return s }
+
+      // ---------- squarified treemap ----------
+      const squarify = (items, X, Y, W, H) => {
+        const out = []
+        const total = items.reduce((s, i) => s + i.value, 0)
+        if (total <= 0 || W <= 1 || H <= 1) return out
+        const scale = (W * H) / total
+        const areas = items.map((i) => ({ node: i, a: Math.max(i.value * scale, 0.0001) }))
+        let x = X, y = Y, w = W, h = H, idx = 0
+        const wr = (row, len) => { const s = row.reduce((p, c) => p + c.a, 0); const mx = Math.max(...row.map((c) => c.a)); const mn = Math.min(...row.map((c) => c.a)); return Math.max((len * len * mx) / (s * s), (s * s) / (len * len * mn)) }
+        while (idx < areas.length) {
+          const len = Math.min(w, h)
+          const row = [areas[idx]]; idx++
+          while (idx < areas.length) {
+            if (wr(row.concat([areas[idx]]), len) <= wr(row, len)) { row.push(areas[idx]); idx++ } else break
+          }
+          const s = row.reduce((p, c) => p + c.a, 0)
+          const side = s / len
+          if (w >= h) { let oy = y; for (const c of row) { const ch = c.a / side; out.push({ node: c.node, x, y: oy, w: side, h: ch }); oy += ch } x += side; w -= side }
+          else { let ox = x; for (const c of row) { const cw = c.a / side; out.push({ node: c.node, x: ox, y, w: cw, h: side }); ox += cw } y += side; h -= side }
+        }
+        return out
+      }
+
+      // ---------- canvas treemap ----------
+      const canvas = $('tm')
+      const ctx = canvas.getContext('2d')
+      const hovercard = $('hovercard')
+      let tmRoot = TREE
+      let hitRects = []
+      let hover = null
+
+      const cssVar = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim()
+      let C = {}
+      const refreshCanvasColors = () => {
+        C = { tested: cssVar('--tested'), testedBg: cssVar('--tested-bg'), untested: cssVar('--untested'),
+          untestedBg: cssVar('--untested-bg'), stage: cssVar('--stage'), text: cssVar('--text'),
+          text2: cssVar('--text-2'), text3: cssVar('--text-3'), line: cssVar('--line-2'), panel: cssVar('--panel-2'), accent: cssVar('--accent') }
+      }
+      refreshCanvasColors()
+
+      const fitCanvas = () => {
+        const r = canvas.parentElement.getBoundingClientRect()
+        const dpr = window.devicePixelRatio || 1
+        canvas.width = r.width * dpr; canvas.height = r.height * dpr
+        canvas.style.width = r.width + 'px'; canvas.style.height = r.height + 'px'
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        return r
+      }
+      const drawNode = (c2, t, depth) => {
+        const n = t.node
+        if (n.isLeaf) { drawLeaf(c2, t); return }
+        c2.fillStyle = depth % 2 ? 'rgba(148,163,184,.055)' : 'rgba(148,163,184,.032)'
+        rrectOn(c2, t.x, t.y, t.w, t.h, 5); c2.fill()
+        c2.strokeStyle = C.line; c2.lineWidth = 1
+        rrectOn(c2, t.x + .5, t.y + .5, t.w - 1, t.h - 1, 5); c2.stroke()
+        const hh = depth === 0 ? 19 : 15
+        if (t.w > 44 && t.h > hh) {
+          c2.fillStyle = C.text3
+          c2.font = '600 ' + (depth === 0 ? 10.5 : 9.5) + 'px ' + FONT
+          const name = clampLabelOn(c2, n.name.toUpperCase(), t.w - 46)
+          const nameW = c2.measureText(name).width
+          c2.fillText(name, t.x + 7, t.y + (depth === 0 ? 13 : 11))
+          c2.globalAlpha = .55
+          c2.font = '500 9px ' + FONT
+          c2.fillText(String(leafCount(n)), t.x + 7 + nameW + 5, t.y + (depth === 0 ? 13 : 11))
+          c2.globalAlpha = 1
+        }
+        if (t.w > 30 && t.h > hh + 12) {
+          hitRects.push({ x: t.x, y: t.y, w: t.w, h: hh, node: n, action: 'zoom' })
+          const sub = squarify(kids(n), t.x + 3, t.y + hh, t.w - 6, t.h - hh - 3)
+          for (const s of sub) drawNode(c2, s, depth + 1)
+        } else {
+          hitRects.push({ x: t.x, y: t.y, w: t.w, h: t.h, node: n, action: 'zoom' })
+        }
+      }
+      const drawLeaf = (c2, t) => {
+        const n = t.node
+        const un = n.tested === 'none'
+        const g = 1 // hairline gap: the stage shows through between tiles
+        c2.fillStyle = un ? C.untestedBg : C.testedBg
+        rrectOn(c2, t.x + g, t.y + g, Math.max(t.w - g * 2, .5), Math.max(t.h - g * 2, .5), 3); c2.fill()
+        if (hover && hover.node === n) { c2.strokeStyle = C.accent; c2.lineWidth = 1.5 }
+        else { c2.strokeStyle = un ? C.untested : C.tested; c2.lineWidth = 1; c2.globalAlpha = un ? .55 : .3 }
+        rrectOn(c2, t.x + g + .5, t.y + g + .5, Math.max(t.w - g * 2 - 1, .5), Math.max(t.h - g * 2 - 1, .5), 3); c2.stroke()
+        c2.globalAlpha = 1
+        if (un && t.w > 24 && t.h > 16) {
+          const s = Math.min(7, t.w * .3)
+          c2.fillStyle = C.untested
+          c2.beginPath(); c2.moveTo(t.x + t.w - g, t.y + g); c2.lineTo(t.x + t.w - g - s, t.y + g); c2.lineTo(t.x + t.w - g, t.y + g + s); c2.closePath(); c2.fill()
+        }
+        if (t.w > 52 && t.h > 15) {
+          c2.fillStyle = C.text; c2.globalAlpha = .92
+          c2.font = '450 10.5px ' + FONT
+          c2.fillText(clampLabelOn(c2, n.name, t.w - 14), t.x + 7, t.y + Math.min(t.h / 2 + 3.5, 14))
+          c2.globalAlpha = 1
+        }
+        hitRects.push({ x: t.x, y: t.y, w: t.w, h: t.h, node: n, action: 'focus' })
+      }
+      const FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+      const rrectOn = (c2, x, y, w, h, r) => {
+        const rr = Math.min(r, w / 2, h / 2)
+        c2.beginPath()
+        if (c2.roundRect) c2.roundRect(x, y, w, h, rr)
+        else c2.rect(x, y, w, h)
+      }
+      const clampLabelOn = (c2, text, max) => {
+        let t = String(text)
+        if (c2.measureText(t).width <= max) return t
+        while (t.length > 1 && c2.measureText(t + '…').width > max) t = t.slice(0, -1)
+        return t + '…'
+      }
+
+      const drawTreemap = () => {
+        const r = fitCanvas()
+        if (r.width < 2 || r.height < 2) { requestAnimationFrame(drawTreemap); return }
+        ctx.clearRect(0, 0, r.width, r.height)
+        hitRects = []
+        const pad = 8
+        const top = squarify(kids(tmRoot), pad, pad, r.width - pad * 2, r.height - pad * 2)
+        for (const t of top) drawNode(ctx, t, 0)
+      }
+
+      // ---------- zoom animation: old frame stretches into the clicked rect's place, new layout fades in ----------
+      const REDUCED = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      let animating = false
+      const snap = () => {
+        const off = document.createElement('canvas')
+        off.width = canvas.width; off.height = canvas.height
+        off.getContext('2d').drawImage(canvas, 0, 0)
+        return off
+      }
+      const easeOut = (t) => 1 - Math.pow(1 - t, 3)
+      const animateZoom = (rect, into) => {
+        // into=true: rect (in the OLD layout) expands to fill the stage. into=false: stage shrinks into rect (of the NEW layout).
+        if (REDUCED) { drawTreemap(); return }
+        const r = canvas.getBoundingClientRect()
+        const W = r.width, H = r.height
+        const old = snap()
+        drawTreemap() // compute the new layout (also refreshes hitRects)
+        const fresh = snap()
+        const t0 = performance.now()
+        animating = true
+        const dpr = window.devicePixelRatio || 1
+        const step = (now) => {
+          const t = Math.min((now - t0) / 200, 1)
+          const e = easeOut(t)
+          ctx.clearRect(0, 0, W, H)
+          if (into) {
+            // viewport of the old frame narrows from full stage to rect
+            const vx = rect.x * e, vy = rect.y * e
+            const vw = W - (W - rect.w) * e, vh = H - (H - rect.h) * e
+            ctx.globalAlpha = 1 - e
+            ctx.drawImage(old, vx * dpr, vy * dpr, vw * dpr, vh * dpr, 0, 0, W, H)
+            ctx.globalAlpha = e
+            ctx.drawImage(fresh, 0, 0, W * dpr, H * dpr, 0, 0, W, H)
+          } else {
+            const vx = rect.x * (1 - e), vy = rect.y * (1 - e)
+            const vw = rect.w + (W - rect.w) * e, vh = rect.h + (H - rect.h) * e
+            ctx.globalAlpha = e
+            ctx.drawImage(fresh, vx * dpr, vy * dpr, vw * dpr, vh * dpr, 0, 0, W, H)
+            ctx.globalAlpha = 1 - e
+            ctx.drawImage(old, 0, 0, W * dpr, H * dpr, 0, 0, W, H)
+          }
+          ctx.globalAlpha = 1
+          if (t < 1) requestAnimationFrame(step)
+          else { animating = false; drawTreemap() }
+        }
+        requestAnimationFrame(step)
+      }
+      const rectOfChild = (parent, child) => {
+        // where `child` sits inside `parent`'s CURRENT full-stage layout (for zoom-out targeting)
+        const r = canvas.getBoundingClientRect()
+        const pad = 8
+        const top = squarify(kids(parent), pad, pad, r.width - pad * 2, r.height - pad * 2)
+        for (const t of top) if (t.node === child) return t
+        return null
+      }
+
+      const hitAt = (px, py) => { for (let i = hitRects.length - 1; i >= 0; i--) { const h = hitRects[i]; if (px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h) return h } return null }
+
+      // ---------- wiring lens: hierarchical edge bundling (Holten) over EXACT import edges ----------
+      // Code files sit on a ring grouped by folder; each import edge is a curve pulled through the folder
+      // hierarchy, so coupling between modules reads as bundled strands and the SCC cycles glow amber.
+      // Exact imports only — inferred call edges would present guesses as structure.
+      const wire = $('wire')
+      const wctx = wire.getContext('2d')
+      let wHover = null // {type:'leaf', id} | {type:'arc', i}
+      const WPAL = ['#5ccfe6', '#ffae57', '#b19bff', '#6ad28a', '#ff8b94', '#7fd1ff', '#f7c66b', '#c792ea', '#9ccc65', '#4db6ac', '#f06292', '#90a4ae']
+      const WIRE = { R: 0, cx: 0, cy: 0, W: 0, H: 0, N: 0, leafPos: new Map(), arcs: [], base: null, dim: null, edges: 0, files: 0 }
+
+      const wireTopo = (() => {
+        const leaves = []
+        const topName = new Map() // leaf -> the child-of-root group it sits under (itself when at repo root)
+        const walk = (node, depth, top) => {
+          node._wd = depth
+          if (node.isLeaf) { leaves.push(node); topName.set(node, top ?? node.name); return }
+          for (const c of kids(node)) walk(c, depth + 1, node === TREE ? c.name : top)
+        }
+        walk(TREE, 0, null)
+        const leafByFile = new Map(leaves.map((l) => [l.path, l]))
+        const idx = new Map(leaves.map((l, i) => [l, i]))
+        const paths = []
+        const byLeaf = new Map() // leaf index -> [path indices]
+        const inC = new Map(), outC = new Map()
+        for (const e of GRAPH.edges) {
+          if (e.kind !== 'imports') continue
+          const a = leafByFile.get(e.from), b = leafByFile.get(e.to)
+          if (!a || !b || a === b) continue
+          const ca = []; let x = a
+          while (x) { ca.push(x); x = x.parent }
+          const inCa = new Set(ca)
+          let lca = b; const cb = []
+          while (!inCa.has(lca)) { cb.push(lca); lca = lca.parent }
+          const nodes = [...ca.slice(0, ca.indexOf(lca) + 1), ...cb.reverse()]
+          const mutual = ix.cycleOf.get(e.from) !== undefined && ix.cycleOf.get(e.from) === ix.cycleOf.get(e.to)
+          const pi = paths.length
+          paths.push({ from: e.from, to: e.to, nodes, mutual })
+          for (const l of [a, b]) { const li = idx.get(l); if (!byLeaf.has(li)) byLeaf.set(li, []); byLeaf.get(li).push(pi) }
+          outC.set(e.from, (outC.get(e.from) || 0) + 1)
+          inC.set(e.to, (inC.get(e.to) || 0) + 1)
+        }
+        let maxDepth = 1
+        for (const l of leaves) maxDepth = Math.max(maxDepth, l._wd)
+        const hubs = new Set(leaves.map((l) => l).sort((p, q) => importance(ix, q.fileId) - importance(ix, p.fileId)).slice(0, 34))
+        return { leaves, topName, idx, paths, byLeaf, inC, outC, maxDepth, hubs }
+      })()
+
+      const wirePos = new Map() // tree node -> {x, y, th}
+      const wireLayout = () => {
+        const r = wire.parentElement.getBoundingClientRect()
+        const dpr = window.devicePixelRatio || 1
+        wire.width = r.width * dpr; wire.height = r.height * dpr
+        wire.style.width = r.width + 'px'; wire.style.height = r.height + 'px'
+        wctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+        const W = r.width, H = r.height
+        const R = Math.max(140, Math.min(W, H) / 2 - 130)
+        const cx = W / 2, cy = H / 2
+        const L = wireTopo.leaves
+        const N = L.length
+        wirePos.clear()
+        WIRE.leafPos.clear()
+        L.forEach((l, i) => {
+          const th = -Math.PI / 2 + (i / N) * Math.PI * 2
+          const p = { x: cx + R * Math.cos(th), y: cy + R * Math.sin(th), th }
+          wirePos.set(l, p)
+          WIRE.leafPos.set(l.path, { x: p.x, y: p.y, th, leaf: l })
+        })
+        const place = (node) => {
+          if (node.isLeaf) return wirePos.get(node).th
+          let lo = Infinity, hi = -Infinity
+          for (const c of kids(node)) { const t = place(c); lo = Math.min(lo, t); hi = Math.max(hi, t) }
+          const th = (lo + hi) / 2
+          const rr = node === TREE ? 0 : R * Math.pow(node._wd / (wireTopo.maxDepth + 1), 1.35)
+          wirePos.set(node, { x: cx + rr * Math.cos(th), y: cy + rr * Math.sin(th), th })
+          return th
+        }
+        place(TREE)
+        // contiguous top-level arcs (leaves arrive in DFS order)
+        const arcs = []
+        L.forEach((l, i) => {
+          const name = wireTopo.topName.get(l)
+          const th = wirePos.get(l).th
+          const last = arcs[arcs.length - 1]
+          if (last && last.name === name) { last.a1 = th; last.i1 = i }
+          else arcs.push({ name, a0: th, a1: th, i0: i, i1: i })
+        })
+        Object.assign(WIRE, { R, cx, cy, W, H, N, arcs, files: N, edges: wireTopo.paths.length })
+        wirePrerender()
+      }
+
+      const BETA = 0.85
+      const wireCtrl = (p) => {
+        const pts = p.nodes.map((n) => wirePos.get(n))
+        const last = pts.length - 1
+        const p0 = pts[0], pn = pts[last]
+        return pts.map((pt, i) => {
+          const t = last ? i / last : 0
+          return { x: BETA * pt.x + (1 - BETA) * (p0.x + t * (pn.x - p0.x)), y: BETA * pt.y + (1 - BETA) * (p0.y + t * (pn.y - p0.y)) }
+        })
+      }
+      const strokeWPath = (c2, pts) => {
+        c2.beginPath()
+        c2.moveTo(pts[0].x, pts[0].y)
+        if (pts.length === 2) c2.lineTo(pts[1].x, pts[1].y)
+        else {
+          for (let i = 1; i < pts.length - 1; i++) c2.quadraticCurveTo(pts[i].x, pts[i].y, (pts[i].x + pts[i + 1].x) / 2, (pts[i].y + pts[i + 1].y) / 2)
+          c2.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y)
+        }
+        c2.stroke()
+      }
+
+      const wirePrerender = () => {
+        const dpr = window.devicePixelRatio || 1
+        const light = document.documentElement.dataset.theme === 'light'
+        const mk = (aEdge, aMutual) => {
+          const off = document.createElement('canvas')
+          off.width = WIRE.W * dpr; off.height = WIRE.H * dpr
+          const c2 = off.getContext('2d')
+          c2.scale(dpr, dpr)
+          c2.lineWidth = 1
+          for (const p of wireTopo.paths) {
+            if (p.mutual) continue
+            c2.strokeStyle = C.accent; c2.globalAlpha = aEdge
+            strokeWPath(c2, wireCtrl(p))
+          }
+          c2.lineWidth = 1.4
+          for (const p of wireTopo.paths) {
+            if (!p.mutual) continue
+            c2.strokeStyle = C.untested; c2.globalAlpha = aMutual
+            strokeWPath(c2, wireCtrl(p))
+          }
+          c2.globalAlpha = 1
+          return off
+        }
+        WIRE.base = mk(light ? 0.15 : 0.1, light ? 0.7 : 0.55)
+        WIRE.dim = mk(0.03, 0.12)
+      }
+
+      const wireSegColor = (name) => WPAL[Math.max(0, [...new Set(WIRE.arcs.map((a) => a.name))].sort().indexOf(name)) % WPAL.length]
+
+      const drawWiring = () => {
+        const { R, cx, cy, W, H } = WIRE
+        wctx.clearRect(0, 0, W, H)
+        const hoverPaths = new Set()
+        const neighbors = new Set()
+        if (wHover && wHover.type === 'leaf') {
+          const l = WIRE.leafPos.get(wHover.id).leaf
+          for (const pi of (wireTopo.byLeaf.get(wireTopo.idx.get(l)) || [])) {
+            hoverPaths.add(pi)
+            const p = wireTopo.paths[pi]
+            neighbors.add(p.from); neighbors.add(p.to)
+          }
+        } else if (wHover && wHover.type === 'arc') {
+          const a = WIRE.arcs[wHover.i]
+          wireTopo.paths.forEach((p, pi) => {
+            const tf = wireTopo.topName.get(WIRE.leafPos.get(p.from).leaf), tt = wireTopo.topName.get(WIRE.leafPos.get(p.to).leaf)
+            if (tf === a.name || tt === a.name) { hoverPaths.add(pi); neighbors.add(p.from); neighbors.add(p.to) }
+          })
+        }
+        const src = wHover ? WIRE.dim : WIRE.base
+        if (src) wctx.drawImage(src, 0, 0, src.width, src.height, 0, 0, W, H)
+        if (hoverPaths.size) {
+          for (const pi of hoverPaths) {
+            const p = wireTopo.paths[pi]
+            wctx.lineWidth = p.mutual ? 1.8 : 1.5
+            wctx.strokeStyle = p.mutual ? C.untested : C.accent
+            wctx.globalAlpha = p.mutual ? 0.95 : 0.8
+            strokeWPath(wctx, wireCtrl(p))
+          }
+          wctx.globalAlpha = 1
+        }
+        // rim dots (the risk necklace: tested/untested per file)
+        for (const l of wireTopo.leaves) {
+          const p = wirePos.get(l)
+          const active = !wHover || neighbors.has(l.path) || (wHover.type === 'leaf' && wHover.id === l.path)
+          wctx.globalAlpha = active ? 1 : 0.22
+          wctx.fillStyle = l.tested === 'none' ? C.untested : C.tested
+          wctx.beginPath(); wctx.arc(p.x, p.y, active && wHover ? 3 : 2.1, 0, Math.PI * 2); wctx.fill()
+        }
+        wctx.globalAlpha = 1
+        // top-level folder arc bands + captions
+        for (let i = 0; i < WIRE.arcs.length; i++) {
+          const a = WIRE.arcs[i]
+          const pad = Math.min(0.006, (a.a1 - a.a0) / 4)
+          wctx.strokeStyle = wireSegColor(a.name)
+          wctx.globalAlpha = wHover && wHover.type === 'arc' && wHover.i === i ? 1 : 0.75
+          wctx.lineWidth = wHover && wHover.type === 'arc' && wHover.i === i ? 5 : 3.5
+          wctx.beginPath(); wctx.arc(cx, cy, R + 13, a.a0 - pad, a.a1 + pad); wctx.stroke()
+          if (a.a1 - a.a0 > 0.055) {
+            const mid = (a.a0 + a.a1) / 2
+            const lx = cx + (R + 24) * Math.cos(mid), ly = cy + (R + 24) * Math.sin(mid)
+            wctx.font = '600 10px ' + FONT
+            wctx.fillStyle = wireSegColor(a.name)
+            wctx.textAlign = Math.cos(mid) >= 0 ? 'left' : 'right'
+            wctx.fillText(a.name.toUpperCase(), lx, ly + 3)
+          }
+        }
+        wctx.globalAlpha = 1
+        wctx.textAlign = 'left'
+        // labels: hubs + the hovered file + its neighbours (radial, flipped on the left half).
+        // Angular culling: leaves arrive in angle order, so one lastTh gate kills label pile-ups.
+        const minGap = 13 / (R + 34)
+        let lastTh = -Infinity
+        for (const l of wireTopo.leaves) {
+          const isHover = wHover && wHover.type === 'leaf' && wHover.id === l.path
+          const isNb = neighbors.has(l.path)
+          if (!isHover && !isNb && !wireTopo.hubs.has(l)) continue
+          if (wHover && !isHover && !isNb) continue
+          const th0 = wirePos.get(l).th
+          if (!isHover && th0 - lastTh < minGap) continue
+          lastTh = th0
+          const p = wirePos.get(l)
+          const flip = Math.cos(p.th) < 0
+          wctx.save()
+          wctx.translate(cx, cy)
+          wctx.rotate(p.th + (flip ? Math.PI : 0))
+          wctx.font = (isHover ? '600 ' : '450 ') + '10px ' + FONT
+          wctx.fillStyle = isHover ? C.text : isNb ? C.text2 : C.text3
+          wctx.textAlign = flip ? 'right' : 'left'
+          wctx.fillText(l.name, (flip ? -1 : 1) * (R + (wireTopo.hubs.has(l) || isHover || isNb ? 34 : 8)), 3.5)
+          wctx.restore()
+        }
+      }
+
+      const wireNearest = (px, py) => {
+        const { R, cx, cy, N } = WIRE
+        if (!N) return null
+        const dx = px - cx, dy = py - cy
+        const rad = Math.hypot(dx, dy)
+        const a = (Math.atan2(dy, dx) + Math.PI / 2 + Math.PI * 2) % (Math.PI * 2)
+        if (rad >= R - 16 && rad <= R + 10) {
+          const guess = Math.round((a / (Math.PI * 2)) * N) % N
+          let best = null, bd = 10
+          for (let k = -2; k <= 2; k++) {
+            const i = (guess + k + N) % N
+            const l = wireTopo.leaves[i]
+            const p = wirePos.get(l)
+            const d = Math.hypot(px - p.x, py - p.y)
+            if (d < bd) { bd = d; best = l }
+          }
+          return best ? { type: 'leaf', id: best.path } : null
+        }
+        if (rad > R + 8 && rad <= R + 22) {
+          const th = a - Math.PI / 2 // back to layout angle space: leaves were placed over [-PI/2, 3PI/2)
+          for (let i = 0; i < WIRE.arcs.length; i++) {
+            const arc = WIRE.arcs[i]
+            if (th >= arc.a0 - 0.004 && th <= arc.a1 + 0.004) return { type: 'arc', i }
+          }
+        }
+        return null
+      }
+
+      wire.addEventListener('mousemove', (ev) => {
+        const r = wire.getBoundingClientRect()
+        const px = ev.clientX - r.left, py = ev.clientY - r.top
+        const h = wireNearest(px, py)
+        const same = (h === null && wHover === null) || (h && wHover && h.type === wHover.type && (h.type === 'leaf' ? h.id === wHover.id : h.i === wHover.i))
+        wire.style.cursor = h ? 'pointer' : 'default'
+        if (!same) { wHover = h; drawWiring() }
+        if (h && h.type === 'leaf') {
+          const n = ix.byId.get(h.id)
+          const imp = wireTopo.outC.get(h.id) || 0, by = wireTopo.inC.get(h.id) || 0
+          hovercard.innerHTML = '<div class="nm">' + esc(n.name) + '</div><div class="pth">' + esc(h.id) + '</div>'
+            + '<div class="meta"><span class="chip ' + (n.testedHow === 'none' ? 'bad' : 'ok') + '">' + (n.testedHow === 'none' ? '◤ no test' : esc(n.testedHow) + ' tested') + '</span>'
+            + '<span class="num">imports ' + imp + '</span><span class="num">imported by ' + by + '</span></div>'
+          hovercard.style.display = 'block'
+          const hw = hovercard.offsetWidth
+          hovercard.style.left = Math.min(px + 14, r.width - hw - 10) + 'px'
+          hovercard.style.top = (py + 16) + 'px'
+        } else if (h && h.type === 'arc') {
+          const a = WIRE.arcs[h.i]
+          hovercard.innerHTML = '<div class="nm">' + esc(a.name) + '/</div><div class="meta"><span class="num">' + (a.i1 - a.i0 + 1) + ' files</span><span style="color:var(--text-3)">strands = its imports</span></div>'
+          hovercard.style.display = 'block'
+          const hw = hovercard.offsetWidth
+          hovercard.style.left = Math.min(px + 14, r.width - hw - 10) + 'px'
+          hovercard.style.top = (py + 16) + 'px'
+        } else hideHover()
+      })
+      wire.addEventListener('mouseleave', () => { if (wHover) { wHover = null; drawWiring() } hideHover() })
+      wire.addEventListener('click', (ev) => {
+        const r = wire.getBoundingClientRect()
+        const h = wireNearest(ev.clientX - r.left, ev.clientY - r.top)
+        if (h && h.type === 'leaf') focusOn(h.id)
+      })
+
+      // ---------- crumb ----------
+      const renderCrumb = () => {
+        const el = $('crumb')
+        if (mode === 'focus') {
+          el.innerHTML = '<a data-home="1">' + esc(REPO) + '</a> <span class="sep">›</span> <span class="here">' + esc(focusId) + '</span>'
+          return
+        }
+        if (mode === 'wiring') {
+          el.innerHTML = '<a data-home="1">' + esc(REPO) + '</a> <span class="sep">›</span> <span class="here">wiring</span> <span class="sep">·</span> '
+            + '<span>' + fmt(WIRE.edges) + ' exact import edges between ' + fmt(WIRE.files) + ' code files · <span style="color:var(--untested)">cycles in amber</span> · hover to trace</span>'
+          return
+        }
+        const chain = []; let c = tmRoot
+        while (c) { chain.unshift(c); c = c.parent }
+        el.innerHTML = chain.map((n, i) => i === chain.length - 1
+          ? '<span class="here">' + esc(n.name || REPO) + '</span>'
+          : '<a data-i="' + i + '">' + esc(n.name || REPO) + '</a> <span class="sep">›</span>').join(' ')
+        el._chain = chain
+      }
+
+      // ---------- ego (focus) view: hand-rolled SVG, three columns ----------
+      const SVGNS = 'http://www.w3.org/2000/svg'
+      const svg = $('ego')
+      const el = (tag, attrs) => { const e = document.createElementNS(SVGNS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e }
+      const EGO_VIS = 12, ROW = 46, PILL_W = 224, PILL_H = 32, CARD_W = 264
+
+      const pillLabel = (name, max) => {
+        let t = String(name)
+        if (t.length > max) t = t.slice(0, max - 1) + '…'
+        return t
+      }
+      const confBetween = (from, to) => ix.conf.get(from + '>' + to) || 'inferred'
+
+      const renderEgo = (id) => {
+        while (svg.firstChild) svg.removeChild(svg.firstChild)
+        const box = svg.getBoundingClientRect()
+        const W = Math.max(box.width, 720), H = Math.max(box.height, 480)
+        svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H)
+
+        const defs = el('defs', {})
+        for (const [mid, color] of [['arr', 'var(--line-2)'], ['arrHi', 'var(--accent)']]) {
+          const m = el('marker', { id: mid, viewBox: '0 0 8 8', refX: 7, refY: 4, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' })
+          const p = el('path', { d: 'M 0 0 L 8 4 L 0 8 z', fill: color })
+          m.appendChild(p); defs.appendChild(m)
+        }
+        svg.appendChild(defs)
+
+        const n = ix.byId.get(id)
+        const e = ego(ix, id, { cap: 9999 })
+        const depsAll = e.dependencies
+        const depnAll = e.dependents.filter((d) => { const nn = ix.byId.get(d.id); return !(nn && nn.isTest) })
+        const cx = W / 2, cy = H / 2
+
+        const column = (arr, side) => {
+          // side: -1 = dependencies (left), 1 = dependents (right)
+          const more = arr.length > EGO_VIS ? arr.length - (EGO_VIS - 1) : 0
+          const vis = more ? arr.slice(0, EGO_VIS - 1) : arr
+          const rows = vis.length + (more ? 1 : 0)
+          const x = side < 0 ? cx - CARD_W / 2 - 120 - PILL_W : cx + CARD_W / 2 + 120
+          const yOf = (i) => cy - ((rows - 1) / 2 - i) * ROW - PILL_H / 2
+          vis.forEach((m, i) => {
+            const y = yOf(i)
+            const mn = ix.byId.get(m.id)
+            const conf = side < 0 ? confBetween(id, m.id) : confBetween(m.id, id)
+            const x1 = side < 0 ? x + PILL_W : x
+            const x2 = side < 0 ? cx - CARD_W / 2 : cx + CARD_W / 2
+            const y1 = y + PILL_H / 2
+            const midX = (x1 + x2) / 2
+            const path = el('path', {
+              d: 'M ' + x1 + ' ' + y1 + ' C ' + midX + ' ' + y1 + ', ' + midX + ' ' + cy + ', ' + x2 + ' ' + cy,
+              fill: 'none', stroke: 'var(--line-2)', 'stroke-width': 1.4,
+              'marker-end': 'url(#arr)',
+            })
+            if (conf !== 'exact') path.setAttribute('stroke-dasharray', '5 4')
+            if (side < 0) path.setAttribute('d', 'M ' + x2 + ' ' + cy + ' C ' + midX + ' ' + cy + ', ' + midX + ' ' + y1 + ', ' + x1 + ' ' + y1)
+            svg.appendChild(path)
+
+            const g = el('g', { class: 'pill', transform: 'translate(' + x + ',' + y + ')', tabindex: 0, role: 'button' })
+            g.appendChild(el('rect', { width: PILL_W, height: PILL_H, rx: 8 }))
+            const dot = el('circle', { cx: 14, cy: PILL_H / 2, r: 3.5, fill: mn && mn.testedHow === 'none' ? 'var(--untested)' : 'var(--tested)' })
+            g.appendChild(dot)
+            const nameT = el('text', { x: 26, y: PILL_H / 2 + 4, 'font-size': 12, fill: 'var(--text)' })
+            nameT.textContent = pillLabel(mn ? mn.name : m.id, 24)
+            g.appendChild(nameT)
+            const impT = el('text', { x: PILL_W - 10, y: PILL_H / 2 + 4, 'font-size': 10.5, fill: 'var(--text-3)', 'text-anchor': 'end' })
+            const mutual = ix.cycleOf && ix.cycleOf.get(id) !== undefined && ix.cycleOf.get(m.id) === ix.cycleOf.get(id)
+            impT.textContent = (mutual ? '⟳ ' : '') + m.importance
+            g.appendChild(impT)
+            const title = el('title', {})
+            title.textContent = m.id + (conf !== 'exact' ? '  (inferred link — possible, not certain)' : '')
+            g.appendChild(title)
+            g.addEventListener('click', () => focusOn(m.id))
+            g.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') focusOn(m.id) })
+            svg.appendChild(g)
+          })
+          if (more) {
+            const y = yOf(rows - 1)
+            const g = el('g', { class: 'pill ghost', transform: 'translate(' + x + ',' + y + ')' })
+            g.appendChild(el('rect', { width: PILL_W, height: PILL_H, rx: 8 }))
+            const t = el('text', { x: PILL_W / 2, y: PILL_H / 2 + 4, 'font-size': 11.5, fill: 'var(--text-3)', 'text-anchor': 'middle' })
+            t.textContent = '+' + more + ' more — see panel list'
+            g.appendChild(t)
+            svg.appendChild(g)
+          }
+          // column caption
+          const cap = el('text', { x: x + PILL_W / 2, y: cy - ((rows - 1) / 2) * ROW - PILL_H / 2 - 16, 'font-size': 10, fill: 'var(--text-3)', 'text-anchor': 'middle', 'letter-spacing': '1' })
+          cap.textContent = side < 0 ? 'DEPENDS ON (' + e.dependenciesTotal + ')' : 'BREAKS IF CHANGED (' + e.codeDependentsTotal + ')'
+          if (rows) svg.appendChild(cap)
+        }
+        column(depsAll, -1)
+        column(depnAll, 1)
+
+        // center card
+        const ch = 88
+        const g = el('g', { transform: 'translate(' + (cx - CARD_W / 2) + ',' + (cy - ch / 2) + ')' })
+        g.appendChild(el('rect', { width: CARD_W, height: ch, rx: 12, fill: 'var(--panel)', stroke: 'var(--accent)', 'stroke-width': 1.4 }))
+        const nm = el('text', { x: 16, y: 30, 'font-size': 15, 'font-weight': 650, fill: 'var(--text)' })
+        nm.textContent = pillLabel(n.name, 26)
+        g.appendChild(nm)
+        const fl = el('text', { x: 16, y: 49, 'font-size': 10.5, fill: 'var(--text-2)', 'font-family': 'ui-monospace, Menlo, monospace' })
+        fl.textContent = pillLabel(n.file + (n.line ? ':' + n.line : ''), 36)
+        g.appendChild(fl)
+        const badge = el('text', { x: 16, y: 70, 'font-size': 10.5, fill: n.testedHow === 'none' ? 'var(--untested)' : 'var(--tested)', 'font-weight': 600 })
+        badge.textContent = (n.testedHow === 'none' ? '◤ no test' : n.testedHow + ' tested') + (e.testDependentsTotal ? '   ·   ' + e.testDependentsTotal + ' tests exercise it' : '')
+        g.appendChild(badge)
+        svg.appendChild(g)
+      }
+
+      // ---------- detail panel ----------
+      const detail = $('detailInner')
+      const listRows = (title, rows, seedId, dir) => {
+        if (!rows.length) return ''
+        const items = rows.slice(0, 18).map((r) => {
+          const nn = ix.byId.get(r.id)
+          const inferred = (dir === 'in' ? confBetween(r.id, seedId) : confBetween(seedId, r.id)) !== 'exact'
+          return '<button class="lrow" data-goto="' + esc(r.id) + '"><span class="imp num">' + r.importance + '</span>'
+            + '<span class="nm">' + esc(nn ? nn.name : r.id) + '</span>'
+            + '<span class="k' + (inferred ? ' inferred' : '') + '">' + (inferred ? 'inferred' : r.kind) + '</span></button>'
+        }).join('')
+        const more = rows.length > 18 ? '<div class="more">+' + (rows.length - 18) + ' more</div>' : ''
+        return '<h3>' + esc(title) + ' (' + rows.length + ')</h3>' + items + more
+      }
+      const annotationRows = (n) => {
+        if (!n.annotations || typeof n.annotations !== 'object') return ''
+        const entries = Object.entries(n.annotations)
+        if (!entries.length) return ''
+        const rows = entries.slice(0, 8).map(([k, v]) =>
+          '<div class="annrow"><span class="k">' + esc(k) + '</span><span class="v">' + esc(typeof v === 'string' ? v : JSON.stringify(v)) + '</span></div>').join('')
+        return '<h3>annotations</h3>' + rows
+      }
+      const showFocusDetail = (id, e) => {
+        const n = ix.byId.get(id)
+        const b = blast(ix, id, { maxDepth: 3, cap: 9999 })
+        const codeDeps = e.dependents.filter((d) => { const nn = ix.byId.get(d.id); return !(nn && nn.isTest) })
+        const testNote = e.testDependentsTotal ? ' <span class="sub num">+' + e.testDependentsTotal + ' tests</span>' : ''
+        const affectedTests = Array.isArray(b.tests) ? b.tests : null
+        detail.innerHTML =
+          '<div class="head"><span class="chip kind">' + esc(n.kind) + '</span>'
+          + '<span class="chip ' + (n.testedHow === 'none' ? 'bad' : 'ok') + '">' + (n.testedHow === 'none' ? '◤ no test' : esc(n.testedHow) + ' tested') + '</span></div>'
+          + '<div class="name">' + esc(n.name) + '</div>'
+          + '<div class="file">' + esc(n.file) + (n.line ? ':' + n.line : '') + '</div>'
+          + annotationRows(n)
+          + '<div class="metric" style="margin-top:10px"><span>breaks if changed (direct)</span><span><b class="impact num">' + e.codeDependentsTotal + '</b>' + testNote + '</span></div>'
+          + '<div class="metric"><span>… code within 3 hops</span><b class="impact num">' + b.transitiveCount + '</b></div>'
+          + '<div class="metric"><span>depends on (direct)</span><b class="dep num">' + e.dependenciesTotal + '</b></div>'
+          + (affectedTests && affectedTests.length
+            ? '<h3>tests to run (' + affectedTests.length + ')</h3>' + affectedTests.slice(0, 14).map((t) =>
+                '<button class="lrow" data-goto="' + esc(t.id) + '"><span class="imp num">d' + t.depth + '</span><span class="nm">' + esc(t.id) + '</span></button>').join('')
+              + (affectedTests.length > 14 ? '<div class="more">+' + (affectedTests.length - 14) + ' more</div>' : '')
+            : '')
+          + listRows('breaks if changed', codeDeps, id, 'in')
+          + listRows('depends on', e.dependencies, id, 'out')
+        detail.scrollTop = 0
+      }
+      detail.addEventListener('click', (ev) => {
+        const a = ev.target.closest('[data-goto]')
+        if (a && ix.byId.has(a.dataset.goto)) focusOn(a.dataset.goto)
+      })
+
+      // ---------- modes + deep link ----------
+      let mode = 'map', focusId = null
+      const writeHash = (h) => { if (location.hash !== h) location.hash = h }
+      const focusOn = (id) => {
+        if (!ix.byId.has(id)) return
+        focusId = id; mode = 'focus'
+        document.body.dataset.mode = 'focus'
+        closeOverlay(); hideHover()
+        const e = ego(ix, id, { cap: 9999 })
+        renderCrumb(); renderLens(); showFocusDetail(id, e)
+        renderEgo(id) // stage may still be resizing (panel slide) — the ResizeObserver re-renders as it settles
+        writeHash('#focus=' + id.split('#').join('%23'))
+      }
+      const renderLens = () => {
+        for (const b of document.querySelectorAll('#lens button')) b.classList.toggle('active', b.dataset.lens === mode)
+      }
+      const showMap = () => {
+        mode = 'map'; focusId = null
+        document.body.dataset.mode = 'map'
+        wHover = null; hideHover()
+        renderCrumb(); renderLens()
+        requestAnimationFrame(() => requestAnimationFrame(drawTreemap))
+        writeHash('')
+      }
+      const showWiring = () => {
+        mode = 'wiring'; focusId = null
+        document.body.dataset.mode = 'wiring' // sync style flip -> the stage rect is valid immediately
+        hideHover(); closeOverlay()
+        renderLens()
+        wireLayout(); drawWiring(); renderCrumb()
+        writeHash('#wiring')
+      }
+      document.getElementById('lens').addEventListener('click', (ev) => {
+        const b = ev.target.closest('button'); if (!b) return
+        if (b.dataset.lens === 'wiring' && mode !== 'wiring') showWiring()
+        else if (b.dataset.lens === 'map' && mode !== 'map') { tmRoot = TREE; showMap() }
+      })
+      const restoreFromHash = () => {
+        const h = location.hash
+        if (h.startsWith('#focus=')) { const id = h.slice(7).split('%23').join('#'); if (ix.byId.has(id)) { focusOn(id); return true } }
+        if (h === '#wiring') { showWiring(); return true }
+        return false
+      }
+      window.addEventListener('hashchange', () => {
+        const h = location.hash
+        if (h.startsWith('#focus=')) { const id = h.slice(7).split('%23').join('#'); if (ix.byId.has(id) && !(mode === 'focus' && focusId === id)) focusOn(id) }
+        else if (h === '#wiring') { if (mode !== 'wiring') showWiring() }
+        else if (mode !== 'map') showMap()
+      })
+
+      // ---------- canvas interactions ----------
+      const hideHover = () => { hovercard.style.display = 'none' }
+      canvas.addEventListener('mousemove', (ev) => {
+        if (animating) return
+        const r = canvas.getBoundingClientRect()
+        const px = ev.clientX - r.left, py = ev.clientY - r.top
+        const h = hitAt(px, py)
+        const changed = (h ? h.node : null) !== (hover ? hover.node : null)
+        hover = h
+        if (changed) drawTreemap()
+        canvas.style.cursor = h ? 'pointer' : 'default'
+        if (h && h.node.isLeaf) {
+          const n = h.node
+          hovercard.innerHTML = '<div class="nm">' + esc(n.name) + '</div><div class="pth">' + esc(n.path) + '</div>'
+            + '<div class="meta"><span class="chip ' + (n.tested === 'none' ? 'bad' : 'ok') + '">' + (n.tested === 'none' ? '◤ no test' : esc(n.tested) + ' tested') + '</span>'
+            + '<span class="num">blast rank ' + n.rank + '</span>' + (n.tfi ? '<span class="num">+' + n.tfi + ' tests</span>' : '') + '</div>'
+          hovercard.style.display = 'block'
+          const hw = hovercard.offsetWidth, mw = r.width
+          hovercard.style.left = Math.min(px + 14, mw - hw - 10) + 'px'
+          hovercard.style.top = (py + 16) + 'px'
+        } else if (h) {
+          hovercard.innerHTML = '<div class="nm">' + esc(h.node.name) + '/</div><div class="pth">' + esc(h.node.path) + '</div>'
+            + '<div class="meta"><span class="num">' + leafCount(h.node) + ' files</span><span style="color:var(--text-3)">click to zoom</span></div>'
+          hovercard.style.display = 'block'
+          const hw = hovercard.offsetWidth
+          hovercard.style.left = Math.min(px + 14, r.width - hw - 10) + 'px'
+          hovercard.style.top = (py + 16) + 'px'
+        } else hideHover()
+      })
+      canvas.addEventListener('mouseleave', () => { hover = null; hideHover(); if (!animating) drawTreemap() })
+      canvas.addEventListener('click', (ev) => {
+        if (animating) return
+        const r = canvas.getBoundingClientRect()
+        const h = hitAt(ev.clientX - r.left, ev.clientY - r.top)
+        if (!h) return
+        if (h.action === 'focus') focusOn(h.node.fileId)
+        else { const rect = { x: h.x, y: h.y, w: h.w, h: h.h }; tmRoot = h.node; hover = null; hideHover(); renderCrumb(); animateZoom(rect, true) }
+      })
+      $('crumb').addEventListener('click', (ev) => {
+        const a = ev.target.closest('a'); if (!a) return
+        if (a.dataset.home !== undefined) { tmRoot = TREE; showMap(); return }
+        const chain = $('crumb')._chain
+        if (chain && a.dataset.i !== undefined) { tmRoot = chain[+a.dataset.i]; showMap() }
+      })
+
+      // ---------- search with ranked pick-list ----------
+      const search = $('search')
+      const slist = $('searchlist')
+      let sHits = [], sActive = 0, sTimer = null
+      const closeSearch = () => { slist.style.display = 'none'; sHits = [] }
+      const renderSearch = () => {
+        if (!sHits.length) { closeSearch(); return }
+        slist.innerHTML = sHits.map((h, i) => {
+          const n = ix.byId.get(h.id)
+          return '<div class="srow' + (i === sActive ? ' active' : '') + '" data-i="' + i + '" role="option">'
+            + '<span class="tdot" style="background:' + (n.testedHow === 'none' ? 'var(--untested)' : 'var(--tested)') + '"></span>'
+            + '<span class="body"><span class="nm">' + esc(n.name) + '</span><span class="pth">' + esc(h.id) + '</span></span>'
+            + '<span class="imp num">' + h.imp + '</span></div>'
+        }).join('')
+        slist.style.display = 'block'
+      }
+      const runSearch = () => {
+        const q = search.value.trim()
+        if (q.length < 2) { closeSearch(); return }
+        sHits = resolve(ix, q)
+          .filter((id) => { const n = ix.byId.get(id); return n && n.kind !== 'test' })
+          .map((id) => ({ id, imp: importance(ix, id) }))
+          .sort((a, b) => b.imp - a.imp)
+          .slice(0, 9)
+        sActive = 0
+        renderSearch()
+      }
+      search.addEventListener('input', () => { clearTimeout(sTimer); sTimer = setTimeout(runSearch, 120) })
+      search.addEventListener('keydown', (ev) => {
+        if (ev.key === 'ArrowDown' && sHits.length) { sActive = (sActive + 1) % sHits.length; renderSearch(); ev.preventDefault() }
+        else if (ev.key === 'ArrowUp' && sHits.length) { sActive = (sActive - 1 + sHits.length) % sHits.length; renderSearch(); ev.preventDefault() }
+        else if (ev.key === 'Enter' && sHits.length) { focusOn(sHits[sActive].id); search.value = ''; closeSearch(); search.blur() }
+        else if (ev.key === 'Escape') { search.value = ''; closeSearch(); search.blur(); ev.stopPropagation() }
+      })
+      slist.addEventListener('mousedown', (ev) => {
+        const row = ev.target.closest('.srow')
+        if (row) { focusOn(sHits[+row.dataset.i].id); search.value = ''; closeSearch(); ev.preventDefault() }
+      })
+      search.addEventListener('blur', () => setTimeout(closeSearch, 120))
+
+      // ---------- overlay: cycles + help ----------
+      const overlay = $('overlay')
+      const overlayCard = $('overlayCard')
+      const closeOverlay = () => overlay.classList.remove('open')
+      overlay.addEventListener('click', (ev) => { if (ev.target === overlay) closeOverlay() })
+      const openCycles = () => {
+        const body = CYCLES.length === 0
+          ? '<p class="sub">No non-trivial dependency cycles — the graph is a clean DAG. The Machine God smiles.</p>'
+          : CYCLES.map((c, i) => '<div class="cyc"><h5>cycle ' + (i + 1) + ' · ' + c.length + ' nodes (blast among members is mutual)</h5>'
+              + c.map((id) => '<button data-goto="' + esc(id) + '">' + esc(id) + '</button>').join('') + '</div>').join('')
+        overlayCard.innerHTML = '<h2>dependency cycles <button class="x" data-close="1" aria-label="close">✕</button></h2>'
+          + '<div class="sub">' + CYCLES.length + ' non-trivial strongly-connected components. Members depend on each other mutually — a change to one can loop back.</div>' + body
+        overlay.classList.add('open')
+      }
+      const openHelp = () => {
+        overlayCard.innerHTML = '<h2>how to read this <button class="x" data-close="1" aria-label="close">✕</button></h2>'
+          + '<div class="help">'
+          + '<p><b>The Map.</b> Every box is a file, nested by folder, <b>sized by blast rank</b> (how much depends on it) and colored <span style="color:var(--tested)">tested</span> / <span style="color:var(--untested)">untested ◤</span>. A <b>big amber box</b> is a high-impact file with no test — your top risk. Click a folder to zoom, a file to focus.</p>'
+          + '<p><b>Focus.</b> Left column: what it depends on. Right: what breaks if you change it (code only — tests are tallied, not drawn). <b>Dashed links are inferred</b> — possible, not certain. ⟳ marks a mutual cycle member.</p>'
+          + '<p><b>Wiring.</b> Every code file on a ring, grouped by folder; each strand is an <b>exact import</b>, bundled along the folder hierarchy — thick bundles = coupled modules, <span style="color:var(--untested)">amber strands = dependency cycles</span>. Hover a file or folder arc to trace its wiring; click a file to focus. Inferred call edges are deliberately not drawn.</p>'
+          + '<p><b>Freshness.</b> This page is a snapshot (see “built … ago”, top-left). The CLI gate knows true staleness; <code>webway reconcile</code> refreshes.</p>'
+          + '<p><kbd>/</kbd> search · <kbd>Esc</kbd> step back · <kbd>#focus=…</kbd> links are shareable.</p>'
+          + '</div>'
+        overlay.classList.add('open')
+      }
+      overlayCard.addEventListener('click', (ev) => {
+        if (ev.target.closest('[data-close]')) { closeOverlay(); return }
+        const b = ev.target.closest('[data-goto]')
+        if (b && ix.byId.has(b.dataset.goto)) { closeOverlay(); focusOn(b.dataset.goto) }
+      })
+      $('cyclesRow').addEventListener('click', openCycles)
+      $('cyclesRow').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') openCycles() })
+      $('helpBtn').addEventListener('click', openHelp)
+
+      // ---------- global keys ----------
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === '/' && ev.target !== search && ev.target.tagName !== 'INPUT') { ev.preventDefault(); search.focus(); return }
+        if (ev.key !== 'Escape' || ev.target.tagName === 'INPUT') return
+        if (overlay.classList.contains('open')) { closeOverlay(); return }
+        if (mode === 'wiring') { showMap(); return }
+        if (mode === 'focus') { tmRoot = TREE; showMap() }
+        else if (tmRoot && tmRoot.parent) {
+          const child = tmRoot
+          tmRoot = tmRoot.parent
+          renderCrumb()
+          const rect = rectOfChild(tmRoot, child)
+          if (rect) animateZoom(rect, false)
+          else drawTreemap()
+        }
+      })
+
+      // one owner for "the stage changed size" — window resizes AND the detail panel sliding in/out
+      const onStageResize = () => { if (mode === 'map') drawTreemap(); else if (mode === 'wiring') { wireLayout(); drawWiring() } else if (focusId) renderEgo(focusId) }
+      if (window.ResizeObserver) new ResizeObserver(onStageResize).observe($('stage'))
+      else window.addEventListener('resize', onStageResize)
+
+      // ---------- boot ----------
+      applyTheme((() => { try { return localStorage.getItem('webway-theme') || 'dark' } catch { return 'dark' } })())
+      if (!restoreFromHash()) showMap()
+    </script>
+  </body>
+</html>

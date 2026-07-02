@@ -79,7 +79,7 @@ const walk = (ix, id, dir, opts) => {
   const seedSet = new Set(seedsFor(ix, id))
   const seedCycle = ix.cycleOf ? ix.cycleOf.get(id) : undefined // defined only if the queried node is in a cycle
   const seen = new Map() // nid -> { depth, from }: `from` is the node that first discovered nid
-  const directTests = new Set() // tests that directly depend on the seed — surfaced, never folded into code impact
+  const testsHit = new Map() // test id -> { depth, via }: tests are collected at every depth now, so "which tests should I run" is answerable; still tallied apart from code impact
   let frontier = [...seedSet]
 
   for (let d = 1; d <= maxDepth; d++) {
@@ -92,7 +92,7 @@ const walk = (ix, id, dir, opts) => {
         const tn = ix.byId.get(nb)
         // walk the CODE graph only: blast asks "what CODE breaks", and a test depending on you is coverage,
         // not breakage. Tests are tallied separately (directTests) and never expand the frontier.
-        if (tn && tn.isTest) { if (d === 1) directTests.add(nb); continue }
+        if (tn && tn.isTest) { const prev = testsHit.get(nb); if (!prev || d < prev.depth) testsHit.set(nb, { depth: d, via: cur }); continue }
 
         seen.set(nb, { depth: d, from: cur })
         next.push(nb)
@@ -125,11 +125,17 @@ const walk = (ix, id, dir, opts) => {
   const transitive = all.filter((x) => x.depth > 1).sort((a, b) => a.depth - b.depth || b.importance - a.importance)
   const exactDirect = direct.filter((x) => x.confidence === 'exact').length
 
+  const tests = [...testsHit.entries()]
+    .map(([id, t]) => ({ id, depth: t.depth, via: t.via }))
+    .sort((a, b) => a.depth - b.depth || (a.id < b.id ? -1 : 1))
+
   return {
     id,
     total: all.length,
     directCount: direct.length,
-    testDirectCount: directTests.size,
+    testDirectCount: tests.filter((t) => t.depth === 1).length,
+    tests,
+    testCount: tests.length,
     transitiveCount: transitive.length,
     exactDirectCount: exactDirect,
     inferredDirectCount: direct.length - exactDirect,

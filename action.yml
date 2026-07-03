@@ -1,0 +1,18 @@
+name: 'webway PR report'
+description: 'Impact of this PR, the tests to run, and a test-debt ratchet — as one PR comment.'
+inputs:
+  fail-on-regression:
+    description: 'Fail the step when the ratchet regresses (untested exports or cycles increased vs base)'
+    required: false
+    default: 'false'
+runs:
+  using: 'composite'
+  steps:
+    # devDeps (tsx) so bin/webway.mjs runs from source when the git checkout has no prebuilt dist/
+    - shell: bash
+      run: cd "$GITHUB_ACTION_PATH" && npm install --no-audit --no-fund --loglevel=error
+    - shell: bash
+      run: node "$GITHUB_ACTION_PATH/scripts/pr-report.mjs"
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        WEBWAY_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}

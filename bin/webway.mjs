@@ -28,9 +28,12 @@ const HELP = `webway — honest blast-radius for a TypeScript codebase
   webway dead [module]         exported symbols with no known references — deletion candidates (caveated)
   webway cycles                dependency cycles (non-trivial SCCs)
   webway stats                 graph summary
+  webway diff <old-graph.json>   deltas vs a saved graph (--ratchet: exit 4 when untested exports or cycles increase)
   webway init                  build + wire this repo (agent fragment into AGENTS.md/CLAUDE.md, .gitignore)
   webway reconcile             full drift-free rebuild (build --cold)
-  webway watch                 keep the graph warm in the background (debounced, single-flight)
+  webway watch                 foreground daemon: keeps the graph warm AND answers socket queries (webway daemon start for background)
+  webway daemon start|stop|status|run   resident graph server: answers query verbs with no per-call boot (falls back to direct execution when absent)
+  webway mcp                   Model Context Protocol server on stdio (register: claude mcp add webway -- webway mcp)
   webway install-hooks [root]  git hooks that refresh after branch switch / pull / rebase
   webway open                  open the treemap viewer (from this project's .webway/)
   webway test                  run the fixture regression suite
@@ -47,19 +50,21 @@ const localTsx = path.join(TOOL, 'node_modules', '.bin', 'tsx')
 const runner = existsSync(localTsx) ? localTsx : 'npx'
 const runnerPrefix = existsSync(localTsx) ? [] : ['tsx']
 
-const SCRIPTS = { build: 'src/build.ts', watch: 'src/watch.ts', 'install-hooks': 'src/install-hooks.ts', test: 'test/run.ts' }
+const SCRIPTS = { build: 'src/build.ts', watch: 'src/daemon.ts', daemon: 'src/daemon.ts', mcp: 'src/mcp.ts', 'install-hooks': 'src/install-hooks.ts', test: 'test/run.ts' }
 const ownScript = Object.prototype.hasOwnProperty.call(SCRIPTS, cmd) // own-property guard: `webway toString` etc. must not resolve an inherited prototype member
 const script = ownScript ? SCRIPTS[cmd] : 'src/query.ts'
 const scriptArgs = ownScript ? argv.slice(1) : argv
+// `watch` is now an alias: the daemon's foreground `run` mode (always-on keep-warm + socket service).
+const finalArgs = cmd === 'watch' ? ['run', ...scriptArgs] : scriptArgs
 
 // Prefer the prebuilt CJS bundle (published install) so the CLI runs plain node with no per-call transpile.
 // dist is flat, so strip both the src/ dir and the .ts ext: 'src/query.ts' -> 'query'. test stays dev-only.
 const base = script === 'test/run.ts' ? null : path.basename(script, '.ts')
 const distJs = base ? path.join(TOOL, 'dist', base + '.js') : null
 if (distJs && existsSync(distJs)) {
-  const d = spawnSync(process.execPath, [distJs, ...scriptArgs], { stdio: 'inherit' })
+  const d = spawnSync(process.execPath, [distJs, ...finalArgs], { stdio: 'inherit' })
   process.exit(d.status ?? 1)
 }
 
-const r = spawnSync(runner, [...runnerPrefix, path.join(TOOL, script), ...scriptArgs], { stdio: 'inherit' })
+const r = spawnSync(runner, [...runnerPrefix, path.join(TOOL, script), ...finalArgs], { stdio: 'inherit' })
 process.exit(r.status ?? 1)

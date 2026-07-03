@@ -20,6 +20,10 @@ The order is intent, not a schedule; nothing here is a dated promise. Items move
   - the treemap — every file a box, blast-sized, tested vs untested;
   - focus — one node's dependencies on one side, dependents on the other, tests tallied;
   - Wiring — every exact import as a hierarchically-bundled strand, cycles in amber.
+- **A daemon with three faces.** One resident process exposed as a fast CLI socket (same verbs, no per-call boot), an MCP server (the read verbs as agent tools), and the keep-warm watcher folded in — every face fails open to direct execution, so the plain CLI stays the always-correct floor.
+- **A GitHub Action + ratchet.** Every PR gets one comment — impact, tests to run, exact/inferred totals — plus a test-debt ratchet that exits 4 when untested exports or cycles grow; the comment is idempotent via a marker (updated in place, never duplicated).
+- **A live-demo pipeline.** A script clones a real repo, builds the graph, and stages the full viewer for GitHub Pages; the gh-pages branch is pushed manually (the script prints the exact commands, never runs them).
+- **A docker compose recipe.** One service beside your app runs `webway daemon run` in the foreground; the recipe lives in the README, with the honest caveat that a unix socket does not cross the Docker-Desktop VM boundary.
 
 ## Next — accuracy
 
@@ -27,18 +31,14 @@ The graph gets sharper before it gets bigger.
 
 - **Diff-aware impact.** Classify each changed file: interface change (the export surface moved → reference sites, exact) vs behavior change (body only → call-reachable, inferred). Same diff, much tighter answer. Deferred — groundwork shipped in schema 7 (`GNode.endLine`) + `--since` ref validation; remaining: old export-surface comparison + a no-regex hunk parser.
 
-## Then — resident
+## Then — measured
 
-The same engine, running where the work happens.
+The resident faces shipped; what stays open is proving the value, not asserting it — the README carries no efficacy claim until this runs.
 
-- **A daemon with three faces.** One resident process, exposed as:
-  - a fast CLI socket — same verbs, no per-call startup;
-  - an MCP server — for agents that speak tools;
-  - the watcher — the keep-warm rebuild loop, folded in.
-- **A docker dev-sidecar recipe.** The same daemon, packaged for containerized dev environments — one compose service beside your app.
-- **A GitHub Action.** Every PR gets a comment: the impact of the diff, the tests to run, and a test-debt ratchet (untested exports may not increase, cycles may not grow).
-- **A zero-install live demo.** The full viewer, built against a real codebase, on GitHub Pages.
-- **An eval.** Measure an agent with webway against the same agent without it, on refactor tasks — and publish the numbers either way.
+- **An eval.** Measure an agent with webway against the same agent without it, on seeded refactor tasks:
+  - corpus — seeded breaking changes (export rename, signature change, export deletion) in pinned OSS repos;
+  - metric — broken callers remaining when the agent declares done, with vs without webway tools;
+  - arbitration — tsc plus the target repo's own test suite.
 
 ## Later — universal
 

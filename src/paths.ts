@@ -16,3 +16,11 @@ export const webwayDir = (root: string): string => path.join(root, WEBWAY_DIRNAM
 export const graphJsonPath = (root: string): string => path.join(webwayDir(root), GRAPH_JSON)
 export const graphHtmlPath = (root: string): string => path.join(webwayDir(root), GRAPH_HTML)
 export const buildOutDir = (root: string): string => process.env.WEBWAY_OUT ? path.resolve(process.env.WEBWAY_OUT) : webwayDir(root)
+// Daemon artifacts are a runtime rendezvous (socket, pidfile, log), never build output — they NEVER honor
+// WEBWAY_OUT: both writer and readers must target the project's REAL .webway/ or the socket rendezvous misses.
+export const DAEMON_SOCK = 'daemon.sock'
+export const DAEMON_PID = 'daemon.pid'
+export const DAEMON_LOG = 'daemon.log'
+export const daemonSockPath = (root: string): string => path.join(webwayDir(root), DAEMON_SOCK)
+export const daemonPidPath = (root: string): string => path.join(webwayDir(root), DAEMON_PID)
+export const daemonLogPath = (root: string): string => path.join(webwayDir(root), DAEMON_LOG)

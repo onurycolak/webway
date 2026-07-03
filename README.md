@@ -52,10 +52,13 @@ Rather not `npm link`? `node <clone>/bin/webway.mjs <verb>` is the same thing.
 | `dead [module]` | exported symbols with zero known references — deletion candidates, heavily caveated |
 | `cycles` | dependency cycles (non-trivial SCCs; blast/deps among members is mutual) |
 | `stats` | graph summary |
+| `diff <old-graph.json>` | deltas vs a saved graph; `--ratchet` exits 4 when untested exports or cycles increase |
 | `init` | build if needed + wire this repo: agent fragment into AGENTS.md/CLAUDE.md, `.webway/` into .gitignore |
 | `open` | open the treemap viewer from this project's `.webway/` |
 | `reconcile` | full rebuild — the drift-free floor (ordinary `build` is incremental) |
-| `watch` | keep the graph warm in the background (debounced, single-flight rebuilds after edits settle) |
+| `watch` | foreground daemon: keeps the graph warm AND answers socket queries (`webway daemon start` for background) |
+| `daemon start\|stop\|status\|run` | resident graph server — answers query verbs with no per-call boot; optional, the CLI falls back to direct execution |
+| `mcp` | Model Context Protocol server on stdio — the query verbs as agent tools |
 | `install-hooks [root]` | git hooks that rebuild after branch switch / pull / rebase — use watch OR hooks, not both |
 
 Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`; `blast`/`deps` also take `--why <id>` (the evidence chain for one dependent). Ids are `path/file.ts` (a file) or `path/file.ts#symbol` (a function/class/const); a substring resolves if unique, otherwise you get a pick-list.
@@ -76,11 +79,88 @@ Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`; `blast`/
 
 `changed/added/deleted` are counts; `changedFiles` carries at most 10 names; `reason` is set on a continuity break.
 
-**Exit codes.** `0` answered; `1` usage or environment error (no tsconfig.json, no graph yet, git unavailable); `2` the id didn't resolve to exactly one node, or a `--why` target wasn't reached from the seed (or is part of the seed itself); `3` stale-graph refusal — the graph was built by different rules, rebuild first (`stats` and `open` are exempt, so a stale graph can still be inspected). On exit 3 nothing is written to stdout, even with `--json`.
+**Exit codes.** `0` answered; `1` usage or environment error (no tsconfig.json, no graph yet, git unavailable); `2` the id didn't resolve to exactly one node, or a `--why` target wasn't reached from the seed (or is part of the seed itself); `3` stale-graph refusal — the graph was built by different rules, rebuild first (`stats` and `open` are exempt, so a stale graph can still be inspected); `4` (only from `diff --ratchet`) the ratchet regressed — untested exported functions or cycle count increased vs the baseline. On exit 3 nothing is written to stdout, even with `--json`.
+
+**diff / ratchet.** `webway diff <old-graph.json> [--ratchet] [--json]` reports what moved between a saved graph and the current one — nodes and edges by kind, plus two test-debt metrics: **untested exported functions** and **dependency cycles**, each old→new with the NEW/FIXED id lists. `--ratchet` turns those two counts into a gate — it exits 4 if either rose, else 0 (the CI ratchet). The counts are absolute, so legitimate repo growth raises them and a rename reads as one FIXED plus one NEW; judge the NEW list, not the total. Refresh the baseline after accepting growth so the next diff measures against the new floor.
 
 **Programmatic surface.** `import { SCHEMA_VERSION } from 'webway/schema'` for the graph contract (types + version), `'webway/graph-core'` for the traversal engine — the same code the CLI answers with.
 
 **Discipline.** `blast` is a planning tool — run it before editing, not after every edit (your own in-progress edits don't change who the existing callers are). Before committing, run `webway impact` and the tests it names. Refresh with `webway build` at task boundaries — it is incremental (re-derives only changed files plus the dependents their export-surface change can reach); `reconcile` forces the full rebuild when you want the drift-free floor. Answers are bounded and ranked because unbounded transitive closure is unreadable: one hub file's raw closure measured ~7,600 tokens; bounded + ranked is ~400.
+
+## Resident daemon
+
+An optional background process that holds the graph in memory and answers the read verbs over a unix socket. `webway daemon start` spawns it, `stop` ends it, `status` reports it, and `run` is the same loop in the foreground (what `watch` now aliases). Once it is up the ordinary CLI uses it automatically — no flag, no change to any command: using a daemon is automatic, starting one is explicit, not having one is invisible.
+
+The fail-open contract is the whole point:
+
+> if the daemon is absent, stale, crashed, or version-skewed, the CLI answers directly — silently for absence, with at most a one-line stderr hint for anomalies; no daemon state can make the plain CLI worse.
+
+What it buys is structural, not magic: it skips per-call node boot and graph JSON parse; the freshness gate still runs on every query — the daemon is faster, never fresher-looking than it is. A rebuild (the watcher, a git hook, or a manual `webway build`) is picked up on the next query, so a resident process can never serve what direct execution would refuse.
+
+- `WEBWAY_DAEMON=off` forces every query to run direct; `WEBWAY_DAEMON=require` makes a served verb exit 1 rather than fall back — for a script that wants to prove the daemon is carrying the load.
+- Runtime artifacts live at `<root>/.webway/daemon.{sock,pid,log}` (rendezvous state, never redirected by `WEBWAY_OUT`).
+- Security: unix socket, chmod 0600, same-uid access expected.
+- Unix-socket only. On Windows the daemon verbs are unsupported and the CLI simply always runs direct.
+- Restart the daemon after upgrading webway — the version handshake refuses a skewed daemon and the CLI answers directly.
+
+Keep it warm with the daemon (preferred) or `webway install-hooks`, never both — two rebuild loops on one repo just double the work.
+
+### In a container
+
+One compose service, the repo bind-mounted, the daemon in the foreground:
+
+```yaml
+services:
+  webway:
+    image: node:20        # or your project's own dev image
+    working_dir: /app
+    volumes:
+      - .:/app
+    command: webway daemon run
+```
+
+Honest caveat: a unix socket does not cross the Docker-Desktop VM boundary, so the daemon serves processes **inside** the container (your app service in the same compose project), not tools on the host.
+
+## MCP
+
+For agents that speak the Model Context Protocol, `webway mcp` serves the read verbs as tools over stdio. Register it once:
+
+```sh
+claude mcp add webway -- webway mcp
+```
+
+or drop a `.mcp.json` at the repo root:
+
+```json
+{ "mcpServers": { "webway": { "command": "webway", "args": ["mcp"] } } }
+```
+
+Ten tools — `blast`, `deps`, `tests`, `impact`, `node`, `find`, `untested`, `dead`, `cycles`, `stats`. Every tool result is the same `{ v, freshness, answer }` envelope as `--json`, returned as text; a nonzero exit becomes an `isError` result carrying the CLI's stderr (the pick-lists on exit 2, the stale-graph refusal on exit 3), so recovery guidance rides every tool.
+
+## PR comment (GitHub Action)
+
+Add webway to a pull-request workflow and every PR gets one comment: the impact of the diff, the tests to run, the ratchet verdict, and exact/inferred edge totals.
+
+```yaml
+name: webway
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  webway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: onurycolak/webway@main
+        with:
+          fail-on-regression: 'false'   # opt-in teeth; 'true' fails the check on a ratchet regression
+```
+
+To compare against the base, the Action builds the base sha a second time in a temporary git worktree — 2x build cost, zero infrastructure (no cache, no artifact store). The base worktree is `npm install`ed only when the PR workspace already has `node_modules`, so both graphs see the same dependency-resolution state and the ratchet compares like with like. By default the comment is advisory; set `fail-on-regression: 'true'` to make a ratchet regression fail the check.
 
 ## How it stays honest
 
@@ -89,7 +169,7 @@ Query flags: `--depth N` (default 3), `--cap N` (default 15), `--json`; `blast`/
 - **Tested tiers.** `symbol` — a test references the function by name. `file` — a test imports the file but never that symbol: incidental, not real coverage. `none` — no test touches the file. `untested` reports the last two separately instead of one flattering number.
 - **Code vs test fan-in.** `importance` = distinct dependent **code files** (a file that both imports and calls one symbol counts once); test dependents are excluded and surfaced separately (`+N tests`). Coverage stays visible but never inflates rank. The schema-7 rebuild changed this unit, so importance numbers from an older graph are not comparable to new ones — the freshness gate enforces the rebuild (exit 3 on an incompatible graph).
 - **The freshness gate, fail-closed, culprit named.** Every query recomputes the continuity key — a hash of the extractor sources, your `tsconfig.json` + `package.json`, the TypeScript version, and the schema version. A mismatch means the graph was built by different rules: refuse (exit 3) and name the culprit (e.g. `package.json resolution fields changed (deps/exports/imports/type)`). `package.json` now folds only its resolution surface — `dependencies`/`exports`/`imports`/`type`/`overrides`/… — so a `version` or `scripts` edit no longer hard-refuses every query; `tsconfig.json` still folds whole-bytes, because it owns the analysed file set. Then it stat-sweeps every file the graph was built from, re-hashing only the ones whose mtime/size moved (the git-blob sha is the arbiter), and reports drift as a `LAGS` banner naming the files. The whole check is sub-second; reads never block on a rebuild.
-- **Snapshot + gate, not rebuild-per-edit.** Blast depends on call edges, and refreshing those is the type-checker pass — a full build measured ~10s on a 3,300-node repo. Rebuilding per save would pay that per edit; patching only imports would leave blast half-fresh while looking current. So: an accurate snapshot, an honest gate, deliberate rebuilds — `reconcile`, or keep it warm with `watch` or the git hooks (one or the other; both would double-build). Rebuilds are now incremental — per-file facts are cached in `.webway/webway.cache.json` keyed by the same content shas the freshness gate uses; a rebuild re-derives only changed files plus surface-affected dependents (blast radius applied to the build itself), reassembles the whole graph from facts, and is equivalence-tested byte-identical to a full build; a no-source-change rebuild creates no compiler program at all. Any add/delete, global-script change, rules change (tsconfig/package resolution/TS version/extractor), or cache anomaly falls back to the full ~10s build — fail-closed, never a wrong graph. The build summary reports `re-derived / reused / checker scope` as verifiable structure.
+- **Snapshot + gate, not rebuild-per-edit.** Blast depends on call edges, and refreshing those is the type-checker pass — a full build measured ~10s on a 3,300-node repo. Rebuilding per save would pay that per edit; patching only imports would leave blast half-fresh while looking current. So: an accurate snapshot, an honest gate, deliberate rebuilds — `reconcile`, or keep it warm with the daemon (`watch` in the foreground, or `webway daemon start` in the background) or the git hooks (one keeper only; two rebuild loops would double-build). Rebuilds are now incremental — per-file facts are cached in `.webway/webway.cache.json` keyed by the same content shas the freshness gate uses; a rebuild re-derives only changed files plus surface-affected dependents (blast radius applied to the build itself), reassembles the whole graph from facts, and is equivalence-tested byte-identical to a full build; a no-source-change rebuild creates no compiler program at all. Any add/delete, global-script change, rules change (tsconfig/package resolution/TS version/extractor), or cache anomaly falls back to the full ~10s build — fail-closed, never a wrong graph. The build summary reports `re-derived / reused / checker scope` as verifiable structure.
 
 ## Auditing an answer — `--why`
 
@@ -124,6 +204,9 @@ The caveats are the product, not fine print — a `dead` result is only ever "no
 |---|---|
 | `src/build.ts` | the extractor: one TS-compiler pass over the target repo → writes `<root>/.webway/webway.json` + `webway.html` (atomic temp+rename) |
 | `src/query.ts` | the CLI: freshness gate, then every read verb plus `open`/`reconcile` (routes `init` to its own module) |
+| `src/query/verbs.ts` | the callable verbs layer every face shares: flag parsing, all verb closures, the gate, the switch → one deep module rendered to `{ stdout, stderr, exit }` |
+| `src/query/session.ts` | locates + loads + reloads the graph (stat-pair cache) — the one reload rule the CLI, daemon, and MCP faces share |
+| `src/query/client.ts` | the CLI's socket client: try a running daemon, fall open to direct on any absence or anomaly; validates the response shape before transporting |
 | `src/graph-core.mjs` | pure shared traversal + ranking (blast/deps/ego/path/untested/resolve) — imported by the CLI and inlined into the viewer, so they can never disagree. The one `.mjs` among `.ts` is deliberate, not an inconsistency: plain JS with no build step, so the same file runs in Node and inlines into the offline viewer |
 | `src/schema.ts` | the graph contract (`GNode`/`GEdge`/`Graph`) + `SCHEMA_VERSION`, co-located |
 | `src/scc.ts` | Tarjan SCC over the dependency graph → the non-trivial cycles |
@@ -134,8 +217,12 @@ The caveats are the product, not fine print — a `dead` result is only ever "no
 | `src/freshness.ts` | the gate: continuity check + manifest diff + the banner |
 | `src/root.ts` | which project: explicit arg → `$WEBWAY_ROOT` → nearest `tsconfig.json` walking up |
 | `src/runner.ts` | how entrypoints run: prebuilt `dist/*.js` under plain node when present, else the `.ts` source under tsx |
-| `src/watch.ts` | optional keep-warm watcher: debounced, single-flight, no-op-gated rebuilds |
+| `src/daemon.ts` | the resident graph server (`run`/`start`/`stop`/`status`): serves the verbs layer over a unix socket with no per-call boot, keep-warm watcher folded in |
+| `src/mcp.ts` | the MCP face: hand-rolled ndjson JSON-RPC 2.0 over stdio — the query verbs as agent tools, in-process over the verbs layer |
 | `src/install-hooks.ts` | optional git hooks (`post-checkout`/`merge`/`rewrite`/`commit`) firing a detached rebuild |
+| `scripts/pr-report.mjs` | the GitHub Action engine: builds the PR + base graphs, runs `impact`/`diff --ratchet`, posts one idempotent PR comment (`--render` is the test seam) |
+| `scripts/build-demo.mjs` | the gh-pages demo builder: clones a verified-public repo, builds its graph, stages the offline viewer + a landing page (fail-closed leak guard, never pushes) |
+| `action.yml` | the composite GitHub Action (`uses: onurycolak/webway@main`): install, then run `pr-report.mjs` |
 | `bin/webway.mjs` | the `webway` bin: dispatches verbs, prefers the `dist/` bundles |
 | `dist/` | prebuilt CJS bundles (`npm run bundle`) — shipped in the package, not committed |
 | `viewer/viewer-template.html` | the offline viewer source; `inline-viewer.ts` fills its graph-core + graph-data islands |

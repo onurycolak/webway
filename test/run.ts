@@ -7,15 +7,18 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as os from 'node:os'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { checkFreshness } from '../src/freshness'
 import { isIgnoredSource } from '../src/manifest'
+import { daemonSockPath, daemonPidPath } from '../src/paths'
 import { writeViewerHtml, stripModuleExports } from '../src/inline-viewer'
 import { computeCycles } from '../src/scc'
 import * as core from '../src/graph-core.mjs'
 import { propagate } from '../src/build/plan'
 import type { FileFacts } from '../src/build/extract'
 import type { GEdge } from '../src/schema'
+import { runQuery } from '../src/query/verbs'
+import { GraphSession } from '../src/query/session'
 
 const TOOL_DIR = path.resolve(__dirname, '..')
 const FIXTURE_SRC = path.join(__dirname, 'fixture')
@@ -1034,6 +1037,606 @@ check('a live probe does not false-cold the no-op rebuild', () => {
   eq(g.meta.build.mode, 'incremental', 'a stable probe keeps the no-op rebuild incremental')
   eq(g.meta.build.rederived, 0, 'nothing re-derived')
   ok(out.includes('0 re-derived'), 'the summary row confirms the probe-free no-op, got: ' + out)
+})
+
+process.stdout.write('\nquery verbs layer (W3-1):\n')
+check('runQuery answers in-process without exiting (stats, exit 0)', () => {
+  const r = runQuery(['stats'], new GraphSession(FIXTURE))
+  eq(r.exit, 0, 'stats exits 0 in-process')
+  ok(r.stdout.includes('schemaVersion'), 'stdout carries the stats answer')
+  ok(r.stderr.includes('# webway'), 'stderr carries the freshness banner')
+})
+check('runQuery returns exit 2 + pick-list without killing the process', () => {
+  const r = runQuery(['blast', 'core'], new GraphSession(FIXTURE)) // 'core' is ambiguous in the fixture
+  eq(r.exit, 2, 'ambiguous id yields exit 2, not a process kill')
+  ok(r.stderr.includes('Ambiguous'), 'stderr carries the pick-list')
+})
+
+process.stdout.write('\ndaemon core (W3-2):\n')
+// A minimal no-regex raw client run under `node -e`: connect to argv[1], write argv[2] + newline, print the first
+// response line, then exit 0 (also on error / a 2s timer) so a dead daemon reads as an empty answer, never a hang.
+const RAW_CLIENT_SRC = [
+  "const net = require('node:net')",
+  "const c = net.connect(process.argv[1])",
+  "let buf = ''",
+  "let done = false",
+  "const finish = (s) => { if (done) return; done = true; process.stdout.write(s); try { c.destroy() } catch {} process.exit(0) }",
+  "const t = setTimeout(() => finish(''), 2000)",
+  "c.on('connect', () => c.write(process.argv[2] + '\\n'))",
+  "c.on('data', (d) => { buf += d.toString('utf8'); const nl = buf.indexOf('\\n'); if (nl >= 0) { clearTimeout(t); finish(buf.slice(0, nl)) } })",
+  "c.on('error', () => { clearTimeout(t); finish('') })",
+].join('\n')
+const VERSION: string = JSON.parse(fs.readFileSync(path.join(TOOL_DIR, 'package.json'), 'utf8')).version
+const rawRequest = (sock: string, payloadJson: string): string =>
+  spawnSync(process.execPath, ['-e', RAW_CLIENT_SRC, sock, payloadJson], { encoding: 'utf8' }).stdout.trim()
+const daemonReq = (sock: string, argv: string[]): string => rawRequest(sock, JSON.stringify({ v: 1, version: VERSION, argv }))
+const startRaw = (tree: string) => spawn(tsxBin, [path.join(TOOL_DIR, 'src', 'daemon.ts'), 'run', tree], { stdio: 'ignore' })
+const waitReady = (sock: string): void => {
+  // Each spawnSync probe IS the pacing — a bounded condition poll (readiness = an answered request), never a bare sleep.
+  for (let i = 0; i < 100; i++) { if (daemonReq(sock, ['stats']).startsWith('{')) return }
+  throw new Error('daemon never became ready')
+}
+const killDaemon = (proc: ReturnType<typeof spawn>, sock: string): void => {
+  try { proc.kill('SIGTERM') } catch { /* already gone */ }
+  const pid = proc.pid
+  if (pid !== undefined) {
+    // Bounded liveness poll; a cheap node spawn is the pacing between checks (no bare sleep), SIGKILL the deadline fallback.
+    for (let i = 0; i < 50; i++) {
+      try { process.kill(pid, 0) } catch { return }
+      spawnSync(process.execPath, ['-e', ''])
+    }
+  }
+  try { proc.kill('SIGKILL') } catch { /* already gone */ }
+  void sock // accepted for symmetry with the rendezvous being torn down; liveness is the reap signal here
+}
+
+// Checks 1-3 share one daemon on wd1 (raw protocol over the socket); killDaemon in finally reaps it deterministically.
+const wd1 = mkTree('wd1')
+buildTree(wd1)
+const wd1Sock = daemonSockPath(wd1)
+const wd1Proc = startRaw(wd1)
+try {
+  check('daemon run: serves a stats request; a second run reports already running (exit 0)', () => {
+    waitReady(wd1Sock) // inside the check so a never-ready daemon is a contained FAIL, not a suite abort
+    const resp = JSON.parse(daemonReq(wd1Sock, ['stats', '--json']))
+    eq(resp.exit, 0, 'served stats exits 0 through the socket')
+    eq(resp.version, VERSION, 'the response carries the daemon version')
+    eq(JSON.parse(resp.stdout).answer.schemaVersion, 7, 'the socket envelope answer is schema 7')
+    const second = spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'daemon.ts'), 'run', wd1], { encoding: 'utf8' })
+    eq(second.status, 0, 'a second run on the same root is idempotent (exit 0)')
+    ok(second.stdout.includes('already running'), 'the second run reports already running, got: ' + second.stdout)
+  })
+  check('version handshake: mismatched client is refused with both versions named', () => {
+    const parsed = JSON.parse(rawRequest(wd1Sock, JSON.stringify({ v: 1, version: '0.0.0', argv: ['stats'] })))
+    ok(String(parsed.error).includes('version mismatch'), 'names a version mismatch, got: ' + JSON.stringify(parsed))
+    ok(String(parsed.error).includes(VERSION), 'names the daemon version')
+    ok(String(parsed.error).includes('0.0.0'), 'names the client version')
+  })
+  check('daemon survives a garbage request line and still serves', () => {
+    eq(JSON.parse(rawRequest(wd1Sock, 'not json at all')).error, 'bad request', 'a non-JSON line is refused as a bad request')
+    eq(JSON.parse(daemonReq(wd1Sock, ['stats'])).exit, 0, 'the daemon still answers after the garbage line')
+    ok(String(JSON.parse(daemonReq(wd1Sock, ['open'])).error).includes('not a daemon verb'), 'a non-served verb is refused')
+  })
+} finally {
+  killDaemon(wd1Proc, wd1Sock)
+}
+
+check('daemon start/status/stop lifecycle round-trip (CLI verbs, detached)', () => {
+  const wd2 = mkTree('wd2')
+  buildTree(wd2)
+  const daemonSrc = path.join(TOOL_DIR, 'src', 'daemon.ts')
+  const sock = daemonSockPath(wd2)
+  const pidfile = daemonPidPath(wd2)
+  try {
+    const started = execFileSync(tsxBin, [daemonSrc, 'start', wd2], { encoding: 'utf8' })
+    ok(started.includes('running (pid'), 'start reports the running daemon, got: ' + started)
+    execFileSync(tsxBin, [daemonSrc, 'status', wd2], { stdio: 'pipe' }) // execFileSync throws on nonzero -> proves status exit 0
+    const stopped = execFileSync(tsxBin, [daemonSrc, 'stop', wd2], { encoding: 'utf8' })
+    ok(stopped.includes('stopped'), 'stop reports the stopped daemon, got: ' + stopped)
+    ok(!fs.existsSync(sock), 'the socket is gone after stop')
+    ok(!fs.existsSync(pidfile), 'the pidfile is gone after stop')
+    eq(spawnSync(tsxBin, [daemonSrc, 'status', wd2], { encoding: 'utf8' }).status, 1, 'status is 1 once stopped')
+  } finally {
+    spawnSync(tsxBin, [daemonSrc, 'stop', wd2], { stdio: 'ignore' }) // best-effort stop even if an assertion above threw
+  }
+})
+
+process.stdout.write('\ndaemon equivalence (W3-3):\n')
+// off = always direct; require = daemon-or-exit-1 for served verbs (require SUCCESS itself proves the daemon served,
+// so the lock can demand byte-equal stderr too — no debug markers pollute it). cliAuto exercises the default path.
+const cli = (tree: string, args: string[], mode: 'off' | 'require'): { stdout: string; stderr: string; status: number } => {
+  const r = spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), ...args], { cwd: tree, encoding: 'utf8', env: { ...process.env, WEBWAY_DAEMON: mode } })
+  return { stdout: r.stdout, stderr: r.stderr, status: r.status ?? -1 }
+}
+const cliAuto = (tree: string, args: string[]): { stdout: string; stderr: string; status: number } => {
+  const env = { ...process.env }
+  delete env.WEBWAY_DAEMON // auto: use a daemon when the socket exists, fall open silently otherwise
+  const r = spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), ...args], { cwd: tree, encoding: 'utf8', env })
+  return { stdout: r.stdout, stderr: r.stderr, status: r.status ?? -1 }
+}
+
+// Checks 1-2 share one daemon on we1: the equivalence lock (direct off-mode vs daemon require-mode, byte-equal).
+const we1 = mkTree('we1')
+buildTree(we1)
+const we1Sock = daemonSockPath(we1)
+const we1Proc = startRaw(we1)
+try {
+  check('equivalence matrix: stdout+stderr+exit identical, direct vs daemon (16 rows)', () => {
+    waitReady(we1Sock) // inside the check so a never-ready daemon is a contained FAIL, not a suite abort
+    // Byte-stable rows only: a fresh tree banners '# webway fresh' both arms; default impact prints 'no source changes
+    // detected' both arms (richer impact is covered direct by S4). The daemon watches (W3-4), but the matrix only reads
+    // and any write it might wake on is no-op'd by the manifest arbiter, so the watcher never rebuilds mid-matrix.
+    const rows: string[][] = [
+      ['stats'], ['stats', '--json'],
+      ['blast', 'src/core.ts'], ['blast', 'src/core.ts', '--json'],
+      ['blast', 'src/core.ts', '--why', 'src/app.ts'],
+      ['tests', 'src/core.ts'],
+      ['deps', 'src/consumer.ts', '--json'],
+      ['neighbours', 'src/core.ts'],
+      ['path', 'src/app.ts', 'src/core.ts'],
+      ['node', 'src/core.ts#coreFn', '--json'],
+      ['find', 'core'],
+      ['untested'],
+      ['dead', '--json'],
+      ['cycles'],
+      ['impact'], ['impact', '--json'],
+    ]
+    for (const row of rows) {
+      const direct = cli(we1, row, 'off')
+      const daemon = cli(we1, row, 'require')
+      eq(daemon.stdout, direct.stdout, 'stdout equal direct vs daemon: ' + row.join(' '))
+      eq(daemon.stderr, direct.stderr, 'stderr equal direct vs daemon: ' + row.join(' '))
+      eq(daemon.status, direct.status, 'status equal direct vs daemon: ' + row.join(' '))
+    }
+  })
+  check('exit codes survive the daemon: 2 and 3, empty stdout on 3', () => {
+    const miss = ['blast', 'nosuchnode-xyz']
+    const d2 = cli(we1, miss, 'off')
+    const r2 = cli(we1, miss, 'require')
+    eq(d2.status, 2, 'direct: an unresolved node id exits 2')
+    eq(r2.status, 2, 'daemon: an unresolved node id exits 2 (the code is transported, not reinterpreted)')
+    eq(r2.stdout, d2.stdout, 'exit-2 stdout equal direct vs daemon')
+    eq(r2.stderr, d2.stderr, 'exit-2 stderr equal direct vs daemon')
+
+    // Tamper the continuity key so the gate refuses (exit 3); the moved stat pair also proves the daemon's per-request reload.
+    const gpath = path.join(we1, '.webway', 'webway.json')
+    const original = fs.readFileSync(gpath, 'utf8')
+    const g = JSON.parse(original)
+    g.meta.continuityKey = 'broken-by-test'
+    fs.writeFileSync(gpath, JSON.stringify(g))
+    const changed = ['blast', 'src/core.ts']
+    const d3 = cli(we1, changed, 'off')
+    const r3 = cli(we1, changed, 'require')
+    eq(d3.status, 3, 'direct: a broken-continuity graph refuses with exit 3')
+    eq(r3.status, 3, 'daemon: the reloaded session refuses with exit 3')
+    eq(r3.stdout, '', 'exit-3 empties stdout through the daemon')
+    ok(r3.stderr.includes('Refusing to answer'), 'the exit-3 refusal rides the daemon stderr')
+    eq(r3.stdout, d3.stdout, 'exit-3 stdout equal direct vs daemon')
+    eq(r3.stderr, d3.stderr, 'exit-3 stderr equal direct vs daemon')
+
+    fs.writeFileSync(gpath, original) // restore the exact bytes; the daemon reloads and answers cleanly again
+    eq(cli(we1, ['stats'], 'require').status, 0, 'the daemon answers exit 0 once the graph is restored')
+  })
+} finally {
+  killDaemon(we1Proc, we1Sock)
+}
+
+// Checks 3 (stale socket) + 5 (require, no daemon) share we2; the reclaim daemon is reaped inside Check 3.
+const we2 = mkTree('we2')
+buildTree(we2)
+const we2Sock = daemonSockPath(we2)
+check('stale plain-file socket: silent, byte-identical direct fallback; daemon run reclaims', () => {
+  // A crashed daemon can leave a plain FILE where the socket was: the client must treat it as absence, not contact.
+  fs.writeFileSync(we2Sock, 'not a socket')
+  fs.writeFileSync(daemonPidPath(we2), JSON.stringify({ pid: 999999, version: VERSION, startedAt: new Date().toISOString() }))
+  const auto = cliAuto(we2, ['stats'])
+  const off = cli(we2, ['stats'], 'off')
+  eq(auto.stdout, off.stdout, 'a stale socket adds nothing to stdout')
+  eq(auto.stderr, off.stderr, 'a stale socket adds NO hint — byte-identical to no daemon')
+  eq(auto.status, off.status, 'a stale socket leaves the exit code untouched')
+
+  // `daemon run` is the sole writer: it probes (no live peer), unlinks the stale sock+pid, and serves.
+  const proc = startRaw(we2)
+  try {
+    waitReady(we2Sock)
+    ok(daemonReq(we2Sock, ['stats']).startsWith('{'), 'the reclaimed daemon answers a stats request')
+  } finally {
+    killDaemon(proc, we2Sock)
+  }
+})
+
+// Check 4: a garbage server (accepts, writes non-JSON, ends) is the contact anomaly — one hint, still a direct answer.
+const we3 = mkTree('we3')
+buildTree(we3)
+const we3Sock = daemonSockPath(we3)
+const FAKE_SRC = [
+  "const net = require('node:net')",
+  "const srv = net.createServer((s) => { try { s.write('garbage\\n'); s.end() } catch {} })",
+  'srv.listen(process.argv[1])',
+].join('\n')
+check('contact anomaly: garbage server -> direct answer + one hint', () => {
+  const fake = spawn(process.execPath, ['-e', FAKE_SRC, we3Sock], { stdio: 'ignore' })
+  try {
+    // Bounded readiness poll: each cheap node spawn is the pacing, never a bare sleep.
+    for (let i = 0; i < 100 && !fs.existsSync(we3Sock); i++) spawnSync(process.execPath, ['-e', ''])
+    ok(fs.existsSync(we3Sock), 'the fake server bound its socket')
+    const auto = cliAuto(we3, ['stats'])
+    const off = cli(we3, ['stats'], 'off')
+    eq(auto.stdout, off.stdout, 'a contact anomaly still returns the direct answer on stdout')
+    eq(auto.status, off.status, 'a contact anomaly leaves the exit code at the direct value')
+    ok(auto.stderr.includes(off.stderr), 'the direct banner survives beneath the hint')
+    ok(auto.stderr.includes('answered directly'), 'a contact anomaly costs exactly one stderr hint')
+  } finally {
+    try { fake.kill('SIGKILL') } catch { /* already gone */ }
+  }
+})
+
+check('require mode: exit 1 without a daemon for served verbs; non-served verbs run direct', () => {
+  const served = cli(we2, ['stats'], 'require') // we2's daemon was reaped in Check 3
+  eq(served.status, 1, 'require without a reachable daemon fails a served verb')
+  ok(served.stderr.includes('daemon required'), 'the failure names the requirement')
+  const nonServed = cli(we2, ['nonsenseverb'], 'require')
+  eq(nonServed.status, 0, 'a non-served verb bypasses require and runs direct')
+  ok(nonServed.stdout.includes('webway —'), 'the non-served verb printed usage direct')
+})
+
+process.stdout.write('\nwatcher face (W3-4):\n')
+// The daemon is now the sole keep-warm path: `run` ALWAYS watches, so a source edit rebuilds in the background and the
+// session's per-request stat reload serves the new graph. One observable condition folds the whole chain (debounce
+// settle -> spawned build child -> atomic write -> daemon reload). Reuses the W3-2/3 helpers; short trees; kill in finally.
+const ww1 = mkTree('ww1')
+buildTree(ww1)
+const ww1Sock = daemonSockPath(ww1)
+const ww1Proc = startRaw(ww1)
+try {
+  check('watcher: an edit rebuilds and the daemon serves the new graph', () => {
+    waitReady(ww1Sock)
+    fs.appendFileSync(path.join(ww1, 'src', 'orphan.ts'), '\nexport const late9 = (): number => 1\n')
+    // Bounded condition poll: each require-mode probe IS the pacing (a spawnSync, never a bare sleep).
+    const deadline = Date.now() + 30000
+    let served = false
+    while (Date.now() < deadline) {
+      if (cli(ww1, ['find', 'late9'], 'require').stdout.includes('src/orphan.ts#late9')) { served = true; break }
+    }
+    ok(served, 'the daemon served the freshly-built export late9 within 30s')
+  })
+} finally {
+  killDaemon(ww1Proc, ww1Sock)
+}
+
+const ww2 = mkTree('ww2')
+buildTree(ww2)
+const ww2Sock = daemonSockPath(ww2)
+const ww2Proc = startRaw(ww2)
+try {
+  check('out-of-band rebuild picked up per request (no watcher involvement)', () => {
+    waitReady(ww2Sock)
+    const builtAt0 = JSON.parse(cli(ww2, ['stats', '--json'], 'require').stdout).answer.builtAt
+    // A root sidecar is NOT a graph source (the fixture tsconfig globs src|test *.ts), so any watcher wake it triggers
+    // no-ops through the manifest arbiter — the test cannot race a watcher rebuild. The ONLY graph change is the explicit
+    // out-of-band build below, isolating the daemon's per-request stat reload as the thing under test.
+    fs.writeFileSync(path.join(ww2, 'webway.annotations.json'), JSON.stringify({ 'src/core.ts': { owner: 'w3' } }))
+    buildTree(ww2)
+    const a = cli(ww2, ['stats', '--json'], 'require')
+    const b = cli(ww2, ['stats', '--json'], 'off')
+    eq(a.stdout, b.stdout, 'the daemon (require) serves byte-identical stats to direct (off) after an out-of-band build')
+    ok(JSON.parse(a.stdout).answer.builtAt >= builtAt0, 'the daemon reloaded the NEW graph (builtAt advanced)')
+    ok(JSON.parse(b.stdout).answer.builtAt >= builtAt0, 'direct execution reads the NEW graph too')
+  })
+} finally {
+  killDaemon(ww2Proc, ww2Sock)
+}
+
+check('watch alias: initial build + socket service through bin', () => {
+  const ww3 = mkTree('ww3') // graphless: NO buildTree — the alias must build the initial graph itself
+  const ww3Sock = daemonSockPath(ww3)
+  // Through bin so the `watch` -> `daemon run` alias mapping is exercised end to end; the in-suite `npm run bundle`
+  // (early section) already refreshed dist, so bin runs the current daemon under plain node.
+  const proc = spawn(process.execPath, [path.join(TOOL_DIR, 'bin', 'webway.mjs'), 'watch', ww3], { stdio: 'ignore' })
+  try {
+    const deadline = Date.now() + 30000
+    let ready = false
+    while (Date.now() < deadline) {
+      const answered = daemonReq(ww3Sock, ['stats']).startsWith('{') // spawnSync probe = the pacing, never a bare sleep
+      if (answered && fs.existsSync(path.join(ww3, '.webway', 'webway.json'))) { ready = true; break }
+    }
+    ok(ready, 'the watch alias built the initial graph and served the socket within 30s')
+    ok(fs.existsSync(ww3Sock), 'the alias left a live daemon socket')
+  } finally {
+    // bin wraps the daemon in a blocking spawnSync, so the real daemon is a grandchild with its own pidfile: `daemon
+    // stop` reaps it via that pid; killDaemon then confirms the bin wrapper is gone too.
+    spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'daemon.ts'), 'stop', ww3], { stdio: 'ignore' })
+    killDaemon(proc, ww3Sock)
+  }
+})
+
+process.stdout.write('\nmcp face (W3-5):\n')
+// Fully synchronous: each session spawns the MCP server with a scripted stdin, the server answers in arrival order and
+// exits 0 on EOF, so spawnSync captures every response line — no polling, no kill. One built fixture tree, reused.
+const mcpSession = (tree: string, messages: unknown[]): Array<Record<string, unknown>> => {
+  const input = messages.map((m) => typeof m === 'string' ? m : JSON.stringify(m)).join('\n') + '\n'
+  const r = spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'mcp.ts')], { cwd: tree, input, encoding: 'utf8' })
+  return r.stdout.split('\n').filter((l) => l.trim().startsWith('{')).map((l) => JSON.parse(l))
+}
+const wm1 = mkTree('wm1')
+buildTree(wm1)
+
+check('initialize echoes protocolVersion + names webway', () => {
+  const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } } }])
+  eq(res[0].id, 1, 'the first response echoes id 1')
+  eq(res[0].result.protocolVersion, '2025-06-18', 'initialize echoes the client protocolVersion')
+  eq(res[0].result.serverInfo.name, 'webway', 'serverInfo names webway')
+  ok(res[0].result.capabilities.tools !== undefined, 'capabilities.tools is present')
+})
+check('initialized notification is ignored; ping answers', () => {
+  const res: any[] = mcpSession(wm1, [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'ping' },
+  ])
+  eq(res.length, 2, 'the notification draws no response — exactly 2 answers')
+  eq(res[1].id, 2, 'the second response is the ping (id 2)')
+  eq(res[1].result, {}, 'ping result deep-equals {}')
+})
+check('tools/list is the curated 10 with object schemas', () => {
+  const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/list' }])
+  const tools: any[] = res[0].result.tools
+  eq([...tools.map((t) => t.name)].sort(), ['blast', 'cycles', 'dead', 'deps', 'find', 'impact', 'node', 'stats', 'tests', 'untested'], 'the 10 curated tool names')
+  ok(tools.every((t) => typeof t.description === 'string' && t.description.length > 0 && t.inputSchema.type === 'object' && t.inputSchema.additionalProperties === false), 'every entry has a nonempty description + an object schema (additionalProperties false)')
+  eq(tools.find((t) => t.name === 'blast').inputSchema.required, ['id'], 'blast requires exactly id')
+})
+check('tools/call blast returns the envelope as text', () => {
+  const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'blast', arguments: { id: 'src/core.ts' } } }])
+  ok(!res[0].result.isError, 'a successful call is not an error result')
+  const env = JSON.parse(res[0].result.content[0].text)
+  eq(env.v, 1, 'the tool text IS the v1 envelope')
+  ok(env.freshness !== undefined && env.freshness !== null, 'the envelope carries freshness (it rides inside the answer, not a banner)')
+  eq(env.answer.directCount, 2, 'blast(src/core.ts) has 2 direct dependents (pinned by the fixture)')
+})
+check('unresolved id -> isError with the pick-list message and exit 2', () => {
+  const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'blast', arguments: { id: 'zzz-nope' } } }])
+  ok(res[0].result.isError === true, 'an unresolved id is an isError result')
+  const text: string = res[0].result.content[0].text
+  ok(text.includes('No node matches'), 'the pick-list message rides through as text')
+  ok(text.includes('(exit 2)'), 'the exit-2 code is named')
+})
+check('the freshness gate survives the MCP face (exit 3)', () => {
+  const gj = path.join(wm1, '.webway', 'webway.json')
+  const orig = fs.readFileSync(gj)
+  const g = JSON.parse(orig.toString('utf8'))
+  g.meta.continuityKey = 'broken-by-test'
+  fs.writeFileSync(gj, JSON.stringify(g))
+  try {
+    const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'blast', arguments: { id: 'src/core.ts' } } }])
+    ok(res[0].result.isError === true, 'a stale graph refuses through MCP')
+    const text: string = res[0].result.content[0].text
+    ok(text.includes('Refusing to answer'), 'the stale-graph refusal rides through')
+    ok(text.includes('(exit 3)'), 'the exit-3 code is named')
+  } finally {
+    fs.writeFileSync(gj, orig) // restore the pristine graph bytes regardless of the assertions above
+  }
+})
+check('protocol errors: -32601 / -32700 / -32600', () => {
+  const res: any[] = mcpSession(wm1, [
+    { jsonrpc: '2.0', id: 1, method: 'nonesuch/method' },
+    'not json',
+    '[]',
+  ])
+  const byCode = (code: number): any => res.find((r) => r.error && r.error.code === code)
+  ok(byCode(-32601) !== undefined, 'an unknown method with an id yields -32601')
+  const parseErr = byCode(-32700)
+  ok(parseErr !== undefined && parseErr.id === null, 'a non-JSON line yields -32700 with id null')
+  ok(byCode(-32600) !== undefined, 'a JSON array (batch) yields -32600')
+})
+
+process.stdout.write('\ndiff + ratchet (W3-6):\n')
+// A saved baseline vs the current graph. buildTree the tree, snapshot the graph as base.json, append ONE untested
+// exported function, rebuild -> the current graph carries +1 untested. base.json/self.json live at the tree root, not
+// under src|test, so they are never graph sources. All diff runs go direct (mode 'off'): diff is not a DAEMON_VERB.
+const wf1 = mkTree('wf1')
+buildTree(wf1)
+fs.copyFileSync(path.join(wf1, '.webway', 'webway.json'), path.join(wf1, 'base.json'))
+fs.appendFileSync(path.join(wf1, 'src', 'orphan.ts'), '\nexport const rawNew = (): number => 1\n')
+buildTree(wf1)
+check('diff reports the regression and names the NEW offender', () => {
+  const r = cli(wf1, ['diff', 'base.json'], 'off')
+  eq(r.status, 0, 'diff without --ratchet exits 0, got: ' + r.status)
+  ok(r.stdout.includes('untested exported functions: 9 -> 10'), 'names the untested delta, got: ' + r.stdout)
+  ok(r.stdout.includes('src/orphan.ts#rawNew'), 'the NEW list names the fresh offender')
+  ok(r.stdout.includes('RATCHET REGRESSED'), 'the verdict flags the regression')
+})
+check('diff --ratchet: regression exits 4', () => {
+  const r = cli(wf1, ['diff', 'base.json', '--ratchet'], 'off')
+  eq(r.status, 4, 'a ratchet regression exits 4, got: ' + r.status)
+  ok(r.stdout.includes('RATCHET REGRESSED — untested 9 -> 10'), 'the verdict line names the counts, got: ' + r.stdout)
+})
+check('diff --ratchet: self-diff holds, exit 0', () => {
+  fs.copyFileSync(path.join(wf1, '.webway', 'webway.json'), path.join(wf1, 'self.json'))
+  const r = cli(wf1, ['diff', 'self.json', '--ratchet'], 'off')
+  eq(r.status, 0, 'diffing the current graph against itself never regresses, got: ' + r.status)
+  ok(r.stdout.includes('RATCHET OK'), 'the verdict is OK, got: ' + r.stdout)
+})
+check('guards: missing file and schema mismatch exit 1', () => {
+  const missing = cli(wf1, ['diff', 'nope.json'], 'off')
+  eq(missing.status, 1, 'an unreadable baseline exits 1')
+  ok(missing.stderr.includes('nope.json'), 'the error names the missing file, got: ' + missing.stderr)
+  const bad = JSON.parse(fs.readFileSync(path.join(wf1, 'base.json'), 'utf8'))
+  bad.meta.schemaVersion = 6
+  fs.writeFileSync(path.join(wf1, 'bad.json'), JSON.stringify(bad))
+  const mismatch = cli(wf1, ['diff', 'bad.json'], 'off')
+  eq(mismatch.status, 1, 'a cross-schema baseline exits 1')
+  ok(mismatch.stderr.includes('schema mismatch'), 'the error flags a schema mismatch, got: ' + mismatch.stderr)
+  ok(mismatch.stderr.includes('v6'), 'the error names the baseline schema version')
+})
+check('diff --json: envelope + ratchet block', () => {
+  const r = cli(wf1, ['diff', 'base.json', '--json'], 'off')
+  eq(r.status, 0, 'diff --json without --ratchet exits 0')
+  const parsed = JSON.parse(r.stdout)
+  eq(parsed.v, 1, 'the machine envelope version is 1')
+  ok(parsed.freshness, 'the current graph freshness rides the envelope')
+  eq(parsed.answer.ratchet.pass, false, 'the ratchet did not pass')
+  eq(parsed.answer.ratchet.untested.old, 9, 'baseline untested count')
+  eq(parsed.answer.ratchet.untested.new, 10, 'current untested count')
+  ok(parsed.answer.newUntested.includes('src/orphan.ts#rawNew'), 'newUntested names the offender')
+})
+check('diff refuses from a stale current graph (exit 3, empty stdout)', () => {
+  const gpath = path.join(wf1, '.webway', 'webway.json')
+  const original = fs.readFileSync(gpath, 'utf8')
+  const g = JSON.parse(original)
+  g.meta.continuityKey = 'broken-by-test'
+  fs.writeFileSync(gpath, JSON.stringify(g))
+  try {
+    const r = cli(wf1, ['diff', 'base.json'], 'off')
+    eq(r.status, 3, 'a stale current graph refuses the diff')
+    eq(r.stdout, '', 'exit 3 writes nothing to stdout')
+    ok(r.stderr.includes('Refusing to answer'), 'the refusal rides stderr')
+  } finally {
+    fs.writeFileSync(gpath, original) // restore the exact bytes
+  }
+})
+
+process.stdout.write('\naction pr-report (W3-7):\n')
+// The renderer's --render seam takes two envelope files and prints the PR-comment markdown with NO git and NO network,
+// so the layout is unit-testable here. Fixtures mirror the real impact/diff emit shapes (verbs.ts) so a render change
+// that breaks the live path is caught. All runs are spawn-based against scripts/pr-report.mjs from the repo root.
+const w37i = path.join(WORK, 'w37-impact.json')
+const w37d = path.join(WORK, 'w37-diff.json')
+const w37p = path.join(WORK, 'w37-diff-pass.json')
+const impactJson = { v: 1, freshness: { fresh: true }, answer: { mode: 'since abc1234', seeds: ['src/a.ts'], unknown: [], affected: [{ id: 'src/b.ts', depth: 1, importance: 4 }], tests: [{ id: 'test/a.test.ts', depth: 1 }] } }
+const diffJson = { v: 1, freshness: { fresh: true }, answer: { base: { edges: { byConfidence: { exact: 10, inferred: 3 } } }, current: { edges: { byConfidence: { exact: 12, inferred: 5 } } }, newUntested: ['src/a.ts#x'], fixedUntested: [], cyclesAdded: [], cyclesRemoved: [], ratchet: { pass: false, untested: { old: 9, new: 10 }, cycles: { old: 1, new: 1 } } } }
+fs.writeFileSync(w37i, JSON.stringify(impactJson))
+fs.writeFileSync(w37d, JSON.stringify(diffJson))
+const renderReport = (iPath: string, dPath: string) => spawnSync(process.execPath, ['scripts/pr-report.mjs', '--render', iPath, dPath], { cwd: TOOL_DIR, encoding: 'utf8' })
+check('pr-report --render: regression markdown carries marker, impact, tests, verdict, honesty line', () => {
+  const r = renderReport(w37i, w37d)
+  eq(r.status, 0, 'the render seam exits 0, got: ' + r.status + ' / ' + r.stderr)
+  eq(r.stdout.split('\n')[0], '<!-- webway-report -->', 'line 1 is the idempotent-comment marker')
+  ok(r.stdout.includes('src/b.ts'), 'the affected file rides the impact section')
+  ok(r.stdout.includes('test/a.test.ts'), 'the test-to-run rides the impact section')
+  ok(r.stdout.includes('REGRESSED'), 'the ratchet verdict flags the regression')
+  ok(r.stdout.includes('exact') && r.stdout.includes('inferred'), 'the honesty line splits exact vs inferred edges')
+})
+check('pr-report --render: pass verdict and the skipped variant', () => {
+  const passDiff = { v: 1, freshness: { fresh: true }, answer: { base: { edges: { byConfidence: { exact: 10, inferred: 3 } } }, current: { edges: { byConfidence: { exact: 10, inferred: 3 } } }, newUntested: [], fixedUntested: [], cyclesAdded: [], cyclesRemoved: [], ratchet: { pass: true, untested: { old: 9, new: 9 }, cycles: { old: 1, new: 1 } } } }
+  fs.writeFileSync(w37p, JSON.stringify(passDiff))
+  const passR = renderReport(w37i, w37p)
+  eq(passR.status, 0, 'a passing render exits 0')
+  ok(passR.stdout.includes('Ratchet: PASS'), 'a non-regressing ratchet renders PASS, got: ' + passR.stdout)
+  const skipped = renderReport(w37i, path.join(WORK, 'w37-nope.json'))
+  eq(skipped.status, 0, 'a missing diff file still exits 0 (the report is best-effort)')
+  ok(skipped.stdout.includes('skipped'), 'a missing base diff renders the ratchet-skipped variant, got: ' + skipped.stdout)
+})
+
+process.stdout.write('\ndemo staging (W3-8):\n')
+// scripts/build-demo.mjs clones a PUBLIC github repo, builds it, and stages a gh-pages landing page; it never pushes.
+// Offline: the refusal paths fire before any fetch (bad host / bad scheme / non-URL), and the happy path uses
+// --force-i-know with a LOCAL git clone source, so no network is touched. All runs are spawn-based from the repo root.
+const runDemo = (args: string[]) => spawnSync(process.execPath, ['scripts/build-demo.mjs', ...args], { cwd: TOOL_DIR, encoding: 'utf8' })
+check('demo guard: refuses non-github and non-URL targets (leak guard named)', () => {
+  const guardOut = path.join(WORK, 'w38-guard-out')
+  fs.rmSync(guardOut, { recursive: true, force: true })
+  fs.mkdirSync(guardOut, { recursive: true })
+  for (const bad of ['https://gitlab.com/x/y', 'http://github.com/x/y', '/tmp/some-local-dir']) {
+    const r = runDemo(['--repo', bad, '--out', guardOut])
+    eq(r.status, 1, 'refuses ' + bad + ' with exit 1, got: ' + r.status + ' / ' + r.stderr)
+    ok((r.stderr + r.stdout).includes('leak guard') || (r.stderr + r.stdout).includes('refusing'), 'names the leak guard for ' + bad + ', got: ' + r.stderr)
+    ok(fs.readdirSync(guardOut).length === 0, 'no staging happened for ' + bad + ' (--out stays empty)')
+  }
+})
+check('demo: --force-i-know clones, builds, and stages offline; push commands printed; staging has no .git', () => {
+  const tree = mkTree('wg1')
+  const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 'webway', GIT_AUTHOR_EMAIL: 'webway@example.com', GIT_COMMITTER_NAME: 'webway', GIT_COMMITTER_EMAIL: 'webway@example.com' }
+  execFileSync('git', ['init', '-b', 'main'], { cwd: tree, stdio: 'pipe', env: gitEnv })
+  execFileSync('git', ['add', '-A'], { cwd: tree, stdio: 'pipe', env: gitEnv })
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'fixture'], { cwd: tree, stdio: 'pipe', env: gitEnv }) // throwaway repo; skip the machine's commit-signing config
+  const out = path.join(WORK, 'w38-stage')
+  fs.rmSync(out, { recursive: true, force: true })
+  const r = runDemo(['--repo', tree, '--force-i-know', '--out', out])
+  eq(r.status, 0, 'the offline force build exits 0, got: ' + r.status + ' / ' + r.stderr)
+  ok(fs.existsSync(path.join(out, 'webway.html')), 'the built viewer was staged')
+  ok(fs.existsSync(path.join(out, 'index.html')), 'the landing page was staged')
+  ok(fs.existsSync(path.join(out, 'HERO-PLACEHOLDER.txt')), 'the hero placeholder was staged')
+  const index = fs.readFileSync(path.join(out, 'index.html'), 'utf8')
+  ok(index.includes('webway.html'), 'index.html links to the viewer')
+  ok(index.includes('github.com'), 'index.html links to the repo')
+  ok(r.stdout.includes('git push -f origin gh-pages'), 'the manual push block is printed, got: ' + r.stdout)
+  ok(!fs.existsSync(path.join(out, '.git')), 'the script never git-inits the staging dir')
+})
+
+process.stdout.write('\naudit blocker fixes (W3-10):\n')
+// B1 (natural-exit stream drain): the fixture answers are tiny, so truncation is only observable on an answer past the
+// ~64 KiB pipe buffer. One shared big tree — ~400 files with ~120-char basenames — makes `find pipe-drain --json` answer
+// well past it (the fixture tsconfig already globs src/**/*.ts, so the files are auto-included); a truncating
+// process.exit fails JSON.parse on every face. Built once, reused by the direct / daemon / MCP arms; kill in finally.
+const FLOOD = 400
+const floodFiles: Record<string, string> = {}
+for (let i = 0; i < FLOOD; i++) floodFiles['src/pipe-drain-' + 'x'.repeat(100) + i + '.ts'] = 'export const c' + i + ' = 1\n'
+const pd = mkTree('pd1', floodFiles)
+buildTree(pd)
+const pdSock = daemonSockPath(pd)
+let directFind = '' // captured by the direct arm, reused by the daemon arm for the byte-length-equal lock
+
+check('B1 direct: a piped --json answer past the pipe buffer drains whole (exit 0, JSON parses)', () => {
+  // execFileSync pipes stdout and throws on a nonzero exit, so a clean return IS the exit-0 proof.
+  directFind = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'find', 'pipe-drain', '--json'],
+    { cwd: pd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WEBWAY_DAEMON: 'off' } }) // capture stderr so the banner never leaks into the suite log
+  ok(directFind.length > 70000, 'the piped answer exceeds the pipe buffer intact (' + directFind.length + ' bytes; process.exit truncates near 65536)')
+  ok(JSON.parse(directFind).answer.length >= FLOOD, 'the whole JSON parses — a truncated pipe would fail here')
+})
+check('B1 daemon: the socket-served answer drains whole and byte-matches the direct answer', () => {
+  const proc = startRaw(pd)
+  try {
+    waitReady(pdSock)
+    const r = cli(pd, ['find', 'pipe-drain', '--json'], 'require') // require -> served by the daemon (find is a DAEMON_VERB)
+    eq(r.status, 0, 'the daemon-served find exits 0')
+    ok(r.stdout.length > 70000, 'the socket answer also drains past the pipe buffer (' + r.stdout.length + ' bytes)')
+    ok(JSON.parse(r.stdout).answer.length >= FLOOD, 'the daemon-served JSON parses whole')
+    eq(r.stdout.length, directFind.length, 'the daemon answer is byte-length-identical to the direct answer')
+  } finally {
+    killDaemon(proc, pdSock)
+  }
+})
+check('B1 MCP: a scripted tools/call find answer past the pipe buffer survives the EOF exit', () => {
+  const input = [
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'find', arguments: { q: 'pipe-drain' } } }),
+  ].join('\n') + '\n'
+  const r = spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'mcp.ts')], { cwd: pd, input, encoding: 'utf8' })
+  eq(r.status, 0, 'the MCP session exits 0 on stdin EOF')
+  const lines = r.stdout.split('\n').filter((l) => l.trim().startsWith('{'))
+  const callLine = lines[lines.length - 1] ?? '' // the big tools/call response is the last line
+  ok(callLine.length > 70000, 'the tools/call response line drained past the pipe buffer (' + callLine.length + ' bytes)')
+  const parsed = JSON.parse(callLine) // a truncated line would throw here
+  eq(parsed.id, 2, 'the big line is the find call response')
+  ok(JSON.parse(parsed.result.content[0].text).answer.length >= FLOOD, 'the envelope inside carries every match')
+})
+
+// B2 (client response-shape validation): a same-uid peer answering a JSON line WITHOUT stdout/stderr/exit must not make
+// the entry write undefined and crash — it is a contact anomaly (D3): one hint, answer directly. Reuses the W3-3
+// garbage-server pattern (bounded readiness poll, cheap spawn = pacing), but the line is shape-invalid and kept open.
+const ws1 = mkTree('ws1')
+buildTree(ws1)
+const ws1Sock = daemonSockPath(ws1)
+const WRONG_SHAPE_SRC = [
+  "const net = require('node:net')",
+  "const line = JSON.stringify({ v: 1, version: process.argv[2] }) + '\\n'", // parseable JSON, but no stdout/stderr/exit
+  "const srv = net.createServer((s) => { try { s.write(line) } catch {} })", // answers one line, keeps the connection open
+  'srv.listen(process.argv[1])',
+].join('\n')
+check('B2 wrong-shape server: a shape-invalid response -> direct answer + exactly one hint (no stack trace)', () => {
+  const fake = spawn(process.execPath, ['-e', WRONG_SHAPE_SRC, ws1Sock, VERSION], { stdio: 'ignore' })
+  try {
+    for (let i = 0; i < 100 && !fs.existsSync(ws1Sock); i++) spawnSync(process.execPath, ['-e', '']) // bounded readiness poll
+    ok(fs.existsSync(ws1Sock), 'the wrong-shape server bound its socket')
+    const auto = cliAuto(ws1, ['stats'])
+    const off = cli(ws1, ['stats'], 'off')
+    eq(auto.status, 0, 'a wrong-shape response never crashes the CLI — it answers directly, exit 0')
+    eq(auto.stdout, off.stdout, 'the direct answer is byte-identical (no undefined write, no stack trace)')
+    ok(auto.stderr.includes(off.stderr), 'the direct banner survives beneath the hint')
+    eq(auto.stderr.split('answered directly').length - 1, 1, 'exactly one contact-class hint, not zero and not two')
+  } finally {
+    try { fake.kill('SIGKILL') } catch { /* already gone */ }
+  }
 })
 
 fs.rmSync(WORK, { recursive: true, force: true })

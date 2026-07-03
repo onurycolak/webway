@@ -1,6 +1,6 @@
 {
   "name": "webway",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Honest blast-radius for a TypeScript codebase: if I change X, what else breaks — and is it tested? Token-cheap ranked answers for AI agents, plus a self-contained offline treemap for humans.",
   "repository": {
     "type": "git",
@@ -34,10 +34,10 @@
   },
   "scripts": {
     "build": "tsx src/build.ts",
-    "watch": "tsx src/watch.ts",
+    "watch": "tsx src/daemon.ts run",
     "test": "tsx test/run.ts",
     "typecheck": "tsc --noEmit",
-    "bundle": "esbuild src/query.ts src/build.ts src/watch.ts src/install-hooks.ts src/schema.ts src/graph-core.mjs --bundle --platform=node --format=cjs --outdir=dist --external:typescript --log-level=warning",
+    "bundle": "esbuild src/query.ts src/build.ts src/daemon.ts src/mcp.ts src/install-hooks.ts src/schema.ts src/graph-core.mjs --bundle --platform=node --format=cjs --outdir=dist --external:typescript --log-level=warning",
     "prepublishOnly": "npm run bundle && npm test"
   },
   "dependencies": {

@@ -2823,6 +2823,20 @@ check('pr-report --render: pass verdict and the skipped variant', () => {
   eq(skipped.status, 0, 'a missing diff file still exits 0 (the report is best-effort)')
   ok(skipped.stdout.includes('skipped'), 'a missing base diff renders the ratchet-skipped variant, got: ' + skipped.stdout)
 })
+check('pr-report --render: a baseline predating the runtime-cycle split renders unknown, never zero', () => {
+  // A base graph built before the ratchet carried cycles has NO ratchet.cycles. Reporting 0 -> n there
+  // would read as "this PR introduced n cycles"; the honest render is unknown on both sides, and the
+  // REGRESSED verdict must drop the cycles clause rather than invent old/new numbers.
+  const w37u = path.join(WORK, 'w37-diff-nocycles.json')
+  const noCycles = { v: 1, freshness: { fresh: true }, answer: { base: { edges: { byConfidence: { exact: 10, inferred: 3 } } }, current: { edges: { byConfidence: { exact: 12, inferred: 5 } } }, newUntested: ['src/a.ts#x'], fixedUntested: [], cyclesAdded: [], cyclesRemoved: [], ratchet: { pass: false, untested: { old: 9, new: 10 } } } }
+  fs.writeFileSync(w37u, JSON.stringify(noCycles))
+  const r = renderReport(w37i, w37u)
+  eq(r.status, 0, 'a cycle-less baseline still renders, got: ' + r.status + ' / ' + r.stderr)
+  ok(r.stdout.includes('| cycles | unknown | unknown |'), 'the cycles row reads unknown on both sides, got: ' + r.stdout)
+  ok(!r.stdout.includes('| cycles | 0 | 0 |'), 'a missing cycles baseline is never rendered as zero')
+  ok(r.stdout.includes('REGRESSED — untested exported functions 9 -> 10'), 'the untested ratchet still reports its real numbers')
+  ok(!r.stdout.includes(', cycles '), 'the REGRESSED line omits the cycles clause when cycles are unknown, got: ' + r.stdout)
+})
 
 process.stdout.write('\ndemo staging (W3-8):\n')
 // scripts/build-demo.mjs clones a PUBLIC github repo, builds it, and stages a gh-pages landing page; it never pushes.

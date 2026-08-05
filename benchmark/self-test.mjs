@@ -3,6 +3,8 @@ import * as assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import {
   CONDITIONS,
   ValidationError,
@@ -19,6 +21,19 @@ import {
   writeJsonExclusive,
 } from './core.mjs'
 import { collectVerifiedResults, executeRun, validateRunPlan } from './runner.mjs'
+import { createExecutor, killProcessTree } from './executors.mjs'
+import { summarizeEventsText } from './drivers/usage-ledger.mjs'
+import { PRODUCT_ARTIFACT_IGNORE, loadCorpusIndex, readTaskManifest, taskDirectory, validateTaskManifest } from './corpus/tools/fetch-repos.mjs'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const CORPUS_DIR = path.join(HERE, 'corpus')
+const SEAL_CORPUS = path.join(CORPUS_DIR, 'tools', 'seal-corpus.mjs')
+const EXEC_ADAPTER = path.join(HERE, 'adapters', 'exec-adapter.mjs')
+
+// A corpus task is only falsifiable if something outside the evaluator proves the evaluator can fail.
+// The five shipped harnesses use four different filenames; this list is the closed set, so a sixth task
+// must adopt one of them (or extend this list deliberately) instead of shipping an unproven evaluator.
+const ACCEPTANCE_HARNESSES = ['acceptance/run.mjs', 'acceptance.mjs', 'accept-test.mjs', 'scaffold-check.mjs']
 
 const TASK_IDS = ['success', 'agent-crash', 'timeout', 'unsafe', 'terminal-status', 'infrastructure', 'over-budget-crash', 'spawn-failure', 'symlink-crash', 'daemon', 'ratelimit']
 
@@ -208,6 +223,265 @@ const expectReject = async (fn, fragment, message) => {
   check.ok(text.includes(fragment), message + ': expected failure mentioning "' + fragment + '" but got: ' + text)
 }
 
+const issueText = (issues) => issues.map((issue) => issue.path + ': ' + issue.message).join('; ')
+
+// The corpus index and every task manifest it lists must be structurally valid, the listing and the
+// task directories on disk must agree, and each task must ship BOTH the evaluator its manifest names
+// and an acceptance harness that proves that evaluator can fail. Without the last check a new task can
+// ship an evaluator nothing has ever driven red.
+const assertCorpusManifestCompleteness = () => {
+  const { index, issues } = loadCorpusIndex(CORPUS_DIR)
+  check.equal(issueText(issues), '', 'the shipped corpus index is structurally valid')
+  const tasksRoot = path.join(CORPUS_DIR, 'tasks')
+  const onDisk = fs.readdirSync(tasksRoot).filter((name) => !name.startsWith('.') && fs.statSync(path.join(tasksRoot, name)).isDirectory()).sort()
+  check.equal(onDisk.join(','), [...index.tasks].sort().join(','), 'corpus.json lists exactly the task directories on disk (no orphans, no phantoms)')
+  for (const id of index.tasks) {
+    check.equal(issueText(validateTaskManifest(CORPUS_DIR, id)), '', id + ': task manifest is structurally valid')
+    const directory = taskDirectory(CORPUS_DIR, id)
+    const task = readTaskManifest(CORPUS_DIR, id)
+    const evaluator = path.join(directory, task.evaluator_path)
+    check.ok(fs.existsSync(evaluator) && fs.statSync(evaluator).isFile(), id + ': ships the evaluator its manifest names at ' + task.evaluator_path)
+    const harnesses = ACCEPTANCE_HARNESSES.filter((relative) => fs.existsSync(path.join(directory, relative)))
+    check.ok(harnesses.length > 0, id + ': ships an acceptance harness proving its evaluator is falsifiable; expected one of ' + ACCEPTANCE_HARNESSES.join(', '))
+  }
+}
+
+// Cost accounting is only trustworthy if the ledger's output SHAPE is pinned: the runner and the
+// verifier both re-derive usage from these numbers, so a silent field rename or a double-count would
+// mis-price every run.
+const assertUsageLedgerShape = () => {
+  const usageBlock = { input_tokens: 10, cache_creation_input_tokens: 5, cache_read_input_tokens: 7, output_tokens: 3 }
+  const assistantEvent = JSON.stringify({ type: 'assistant', message: { id: 'msg_1', usage: usageBlock, content: [{ type: 'tool_use', id: 'tool_1', name: 'read' }] } })
+  const userEvent = JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tool_1', content: 'abcd' }] } })
+  // the repeats are the CLI's one-event-per-content-block behaviour; the ledger must count them once
+  const summary = summarizeEventsText([assistantEvent, assistantEvent, '{ not json', userEvent, userEvent, JSON.stringify({ type: 'result', total_cost_usd: 1 }), ''].join('\n'))
+
+  check.equal(
+    canonicalJson(summary.usage),
+    canonicalJson({ tokens: { uncached_input: 15, cached_input: 7, output: 3, reasoning: 0, product_internal: 0 }, tool_calls: 1, tool_output_bytes: 4 }),
+    'summarizeEventsText emits the exact run-envelope usage shape, de-duplicated by message/tool id',
+  )
+  check.equal(summary.malformed_lines, 1, 'an unparseable line is counted, not thrown')
+  check.equal(summary.usage_events_seen, true, 'usage_events_seen is true when an assistant event carried a usage block')
+
+  const empty = summarizeEventsText('')
+  check.equal(
+    canonicalJson(empty.usage),
+    canonicalJson({ tokens: { uncached_input: 0, cached_input: 0, output: 0, reasoning: 0, product_internal: 0 }, tool_calls: 0, tool_output_bytes: 0 }),
+    'an empty ledger summarizes to zeroes, never to absent fields',
+  )
+  check.equal(empty.usage_events_seen, false, 'usage_events_seen is false when no assistant usage block was ever observed')
+}
+
+// The one generic adapter every arm runs. Its contract: stdout carries ONLY the product identity on
+// setup (the runner JSON-parses the whole stream), and a version probe that cannot see the pinned
+// version fail-closes rather than attesting an unknown build.
+const assertExecAdapter = (root) => {
+  const noise = [process.execPath, '-e', "process.stdout.write('setup child noise')"]
+  const writeConfig = (name, overrides) => {
+    const file = path.join(root, name)
+    fs.writeFileSync(file, JSON.stringify({
+      adapter_schema: 1,
+      condition: 'plain',
+      setup_commands: [noise],
+      index_commands: [],
+      version_probe: [process.execPath, '-e', "process.stdout.write('probe fixture-adapter-v1')"],
+      expected_identity: { name: 'fixture-product', version: 'fixture-adapter-v1', commit: 'fixture-commit' },
+      ...overrides,
+    }, null, 2) + '\n')
+    return file
+  }
+  const runAdapter = (phase, configFile) => {
+    const env = { ...process.env }
+    if (configFile === null) delete env.BENCHMARK_PRODUCT_CONFIG
+    else env.BENCHMARK_PRODUCT_CONFIG = configFile
+    return spawnSync(process.execPath, [EXEC_ADAPTER, phase], { shell: false, encoding: 'utf8', cwd: root, env })
+  }
+
+  const good = writeConfig('adapter-good.config.json', {})
+  const setup = runAdapter('setup', good)
+  check.equal(setup.status, 0, 'setup exits 0 when the version probe sees the pinned version, got: ' + setup.status + ' / ' + setup.stderr)
+  check.equal(
+    canonicalJson(JSON.parse(setup.stdout)),
+    canonicalJson({ product: { name: 'fixture-product', version: 'fixture-adapter-v1', commit: 'fixture-commit' } }),
+    'setup stdout is exactly the product identity attestation the runner parses',
+  )
+  check.ok(setup.stderr.includes('setup child noise'), 'child stdout is forwarded to stderr so it cannot corrupt the identity attestation')
+
+  const index = runAdapter('index', good)
+  check.equal(index.status, 0, 'index exits 0, got: ' + index.status + ' / ' + index.stderr)
+  check.equal(index.stdout, '', 'index writes nothing on stdout')
+
+  const mismatch = writeConfig('adapter-mismatch.config.json', { expected_identity: { name: 'fixture-product', version: 'fixture-adapter-v2-absent', commit: 'fixture-commit' } })
+  const failClosed = runAdapter('setup', mismatch)
+  check.equal(failClosed.status, 1, 'a version probe that cannot see the pinned version fail-closes with exit 1')
+  check.ok(failClosed.stderr.includes('identity mismatch'), 'the fail-closed reason names the identity mismatch, got: ' + failClosed.stderr)
+
+  check.equal(runAdapter('sabotage', good).status, 2, 'an unknown phase is adapter misuse (exit 2), not a product crash')
+  check.equal(runAdapter('setup', null).status, 2, 'a missing BENCHMARK_PRODUCT_CONFIG is adapter misuse (exit 2)')
+}
+
+// The single executor hands the runner a phase spec plus the terminator that SIGKILLs the whole
+// detached group; a terminator that only killed the direct child would leave descendants holding the
+// runner's pipes open.
+const assertExecutors = async () => {
+  const repository = path.join(os.tmpdir(), 'executor-fixture-repository')
+  const spec = createExecutor({ repository }).phaseSpec(['node', '-e', ''])
+  check.equal(canonicalJson(spec.argv), canonicalJson(['node', '-e', '']), 'phaseSpec passes the inner argv through unchanged')
+  check.equal(spec.cwd, repository, 'phaseSpec runs the phase in the staged repository copy')
+  check.equal(spec.terminate, killProcessTree, 'phaseSpec hands the runner the process-group terminator')
+
+  killProcessTree(null)
+  killProcessTree({})
+  check.ok(true, 'killProcessTree is a no-op for a child that never acquired a pid')
+
+  if (process.platform !== 'win32') {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' })
+    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
+    const exited = new Promise((resolve) => child.once('exit', (code, signal) => resolve(signal ?? code)))
+    killProcessTree(child)
+    check.equal(await exited, 'SIGKILL', 'killProcessTree SIGKILLs a live detached process group')
+  }
+}
+
+const runSeal = (args) => spawnSync(process.execPath, [SEAL_CORPUS, ...args], { shell: false, encoding: 'utf8' })
+
+// seal-corpus computes the hashes that make a result trustworthy. Two properties matter: the same
+// inputs must compile to the same manifest hash (otherwise nothing is reproducible), and a single
+// changed byte in a task tree must move that hash (otherwise the seal detects no tamper).
+const assertSealCorpusDeterminismAndTamper = (root) => {
+  const experimentDir = path.join(root, 'seal-experiment')
+  fs.mkdirSync(experimentDir, { recursive: true })
+  const sealTo = (outDir, corpusDir) => {
+    const result = runSeal([experimentDir, '--corpus', corpusDir, '--out', outDir, '--dry-run'])
+    check.equal(result.status, 0, 'a dry-run seal over ' + path.basename(corpusDir) + ' exits 0, got: ' + result.status + ' / ' + result.stderr)
+    return readJson(path.join(outDir, 'manifest.json'))
+  }
+
+  const corpusBefore = treeSha256(CORPUS_DIR)
+  const first = sealTo(path.join(root, 'seal-a'), CORPUS_DIR)
+  const second = sealTo(path.join(root, 'seal-b'), CORPUS_DIR)
+  // the read-only seam: --dry-run hashes task trees in place and writes only under --out
+  check.equal(treeSha256(CORPUS_DIR), corpusBefore, 'a dry-run seal never writes into the corpus tree it is hashing')
+  check.equal(first.content_sha256, second.content_sha256, 'two dry-run seals of identical inputs compile to the same manifest hash')
+
+  check.equal(
+    runSeal([experimentDir, '--corpus', CORPUS_DIR, '--out', path.join(root, 'seal-a'), '--dry-run']).status,
+    2,
+    'seal-corpus refuses to compile into an existing output directory rather than overwriting a prior seal',
+  )
+
+  const copiedCorpus = path.join(root, 'corpus-copy')
+  fs.cpSync(CORPUS_DIR, copiedCorpus, { recursive: true })
+  const baseline = sealTo(path.join(root, 'seal-copy'), copiedCorpus)
+  const tamperTask = 'dijkstra-negative-control'
+  fs.appendFileSync(path.join(copiedCorpus, 'tasks', tamperTask, 'template', 'dijkstra.ts'), '\n// tampered\n')
+  const tampered = sealTo(path.join(root, 'seal-tampered'), copiedCorpus)
+
+  const treeOf = (manifest) => manifest.tasks.find((task) => task.id === tamperTask).repository.tree_sha256
+  check.equal(treeOf(baseline), treeOf(first), 'an untouched copy of the corpus hashes identically to the shipped one')
+  check.ok(treeOf(tampered) !== treeOf(baseline), 'one appended byte in a task template moves that task tree_sha256')
+  check.ok(tampered.content_sha256 !== baseline.content_sha256, 'a tampered task tree moves the sealed manifest hash')
+}
+
+// claude-cli-driver.mjs has no static importer; the seam that makes it live is seal-corpus's driver
+// map, reached only by a spec naming driver "claude-cli". If this ever fails to stage the file, the
+// driver really is vestigial and should be deleted.
+const assertClaudeCliDriverIsReachable = (root) => {
+  const experimentDir = path.join(root, 'claude-cli-experiment')
+  fs.mkdirSync(experimentDir, { recursive: true })
+  fs.writeFileSync(path.join(experimentDir, 'experiment.json'), JSON.stringify({
+    experiment_id: 'claude-cli-reachability-probe',
+    models: [{ id: 'claude-cli-model', driver: 'claude-cli', attempts: 1, provider: 'anthropic', snapshot: 'probe-snapshot', reasoning: 'none', context_limit: 200000 }],
+  }, null, 2) + '\n')
+  const outDir = path.join(root, 'seal-claude-cli')
+  const result = runSeal([experimentDir, '--corpus', CORPUS_DIR, '--out', outDir, '--dry-run'])
+  check.equal(result.status, 0, 'a spec naming the claude-cli driver compiles, got: ' + result.status + ' / ' + result.stderr)
+  const manifest = readJson(path.join(outDir, 'manifest.json'))
+  check.equal(manifest.models[0].agent.path, 'inputs/drivers/claude-cli-driver.mjs', 'the claude-cli driver is staged as the model agent artifact')
+  check.ok(fs.existsSync(path.join(outDir, 'inputs', 'drivers', 'claude-cli-driver.mjs')), 'the staged claude-cli driver file really exists on disk')
+  const plan = readJson(path.join(outDir, 'run-plan.json'))
+  check.equal(plan.environment.fixed.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1', 'naming the claude-cli driver turns on the host CLI telemetry hygiene in the run plan')
+
+  const unknown = path.join(root, 'unknown-driver-experiment')
+  fs.mkdirSync(unknown, { recursive: true })
+  fs.writeFileSync(path.join(unknown, 'experiment.json'), JSON.stringify({ models: [{ id: 'bogus', driver: 'no-such-driver', attempts: 1, provider: 'x', snapshot: 'y', reasoning: 'none', context_limit: 1 }] }, null, 2) + '\n')
+  const refused = runSeal([unknown, '--corpus', CORPUS_DIR, '--out', path.join(root, 'seal-unknown'), '--dry-run'])
+  check.equal(refused.status, 1, 'a spec naming an unknown driver is refused, not silently staged')
+  check.ok(refused.stderr.includes('unknown driver'), 'the refusal names the unknown driver, got: ' + refused.stderr)
+}
+
+// The offline corpus validator is what stops a malformed or escaping task from ever reaching a seal.
+// Each probe mutates exactly one field of a known-good synthetic corpus so the reported issue is
+// attributable to that field.
+const assertCorpusValidatorRejections = (root) => {
+  const corpusDir = path.join(root, 'synthetic-corpus')
+  const taskId = 'probe-task'
+  const taskDir = path.join(corpusDir, 'tasks', taskId)
+  const goodTask = {
+    task_schema: 1,
+    id: taskId,
+    status: 'unsealed_candidate',
+    kind: 'change',
+    family: 'feature_extension',
+    regime: 'cross_module',
+    surfaces: ['service'],
+    repository: {
+      source: 'template',
+      origin: null,
+      pin_commit: null,
+      license: 'MIT',
+      ecosystem: 'typescript',
+      dependency_lock_path: 'package-lock.json',
+      mutation_script: null,
+      mutation_seed: null,
+    },
+    prompt_path: 'prompt.md',
+    evaluator_path: 'evaluator.mjs',
+    required_gates: [
+      { id: 'task', kind: 'task_specific' },
+      { id: 'regression', kind: 'regression' },
+      { id: 'static', kind: 'static' },
+      { id: 'invariant', kind: 'invariant' },
+    ],
+    budgets: { gross_tokens: 1000, wall_ms: 10000, tool_calls: 20, tool_output_bytes: 10000 },
+    notes: 'synthetic probe task',
+  }
+  const writeTask = (task) => fs.writeFileSync(path.join(taskDir, 'task.json'), JSON.stringify(task, null, 2) + '\n')
+  const writeIndex = (index) => fs.writeFileSync(path.join(corpusDir, 'corpus.json'), JSON.stringify(index, null, 2) + '\n')
+  const goodIndex = { corpus_schema: 1, status: 'unsealed_candidate', tasks: [taskId], product_artifact_ignore: [...PRODUCT_ARTIFACT_IGNORE] }
+  const withTask = (overrides) => {
+    writeTask({ ...goodTask, ...overrides })
+    return issueText(validateTaskManifest(corpusDir, taskId))
+  }
+
+  put(corpusDir, 'tasks/' + taskId + '/prompt.md', 'do the thing\n')
+  put(corpusDir, 'tasks/' + taskId + '/evaluator.mjs', '// probe evaluator\n')
+  put(corpusDir, 'tasks/' + taskId + '/template/package-lock.json', '{"lockfileVersion":3}\n')
+  writeIndex(goodIndex)
+  writeTask(goodTask)
+
+  check.equal(issueText(loadCorpusIndex(corpusDir).issues), '', 'a well-formed synthetic corpus index reports no issues')
+  check.equal(withTask({}), '', 'a well-formed synthetic task manifest reports no issues')
+
+  writeIndex({ ...goodIndex, product_artifact_ignore: [...PRODUCT_ARTIFACT_IGNORE, '.extra/'] })
+  check.ok(issueText(loadCorpusIndex(corpusDir).issues).includes('product_artifact_ignore'), 'drifting the product-artifact ignore list off the frozen list is an index issue')
+
+  writeIndex({ ...goodIndex, tasks: ['../escape'] })
+  check.ok(issueText(loadCorpusIndex(corpusDir).issues).includes('tasks[0]'), 'a task id carrying a path separator is an index issue')
+  writeIndex(goodIndex)
+
+  check.ok(withTask({ prompt_path: '../../escape.md' }).includes('must stay inside the task directory'), 'a prompt path escaping the task directory is rejected')
+  check.ok(withTask({ required_gates: goodTask.required_gates.slice(0, 3) }).includes('required_gates'), 'a task missing one of the four required gate kinds is rejected')
+  check.ok(withTask({ budgets: { ...goodTask.budgets, gross_tokens: 0 } }).includes('budgets.gross_tokens'), 'a non-positive token budget is rejected')
+  check.ok(withTask({ repository: { ...goodTask.repository, dependency_lock_path: 'missing-lock.json' } }).includes('lock file is missing inside the template tree'), 'a template tree without the lock file its manifest names is rejected')
+
+  fs.symlinkSync('/dev/null', path.join(taskDir, 'template', 'sneaky-link'))
+  check.ok(withTask({}).includes('symlinks or special files'), 'a template tree containing a symlink is rejected')
+  fs.rmSync(path.join(taskDir, 'template', 'sneaky-link'))
+  writeTask(goodTask)
+}
+
 const main = async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'benchmark-spine-v2-'))
   try {
@@ -387,6 +661,15 @@ const main = async () => {
     const wrongSchema = JSON.parse(JSON.stringify(manifest))
     wrongSchema.schema_version = 2
     check.throws(() => validateManifest(sealDocument(wrongSchema)), (error) => error instanceof ValidationError && error.issues.some((issue) => issue.message.includes('must equal 1')), 'a manifest at the wrong schema version is rejected')
+
+    // corpus + tooling: the inputs and the machinery that hashes them, checked against the SHIPPED corpus
+    assertCorpusManifestCompleteness()
+    assertUsageLedgerShape()
+    assertExecAdapter(root)
+    await assertExecutors()
+    assertSealCorpusDeterminismAndTamper(root)
+    assertClaudeCliDriverIsReachable(root)
+    assertCorpusValidatorRejections(root)
 
     process.stdout.write(JSON.stringify({ ok: true, checks: checkCount, blocks: assignment.blocks.length, runs: collected.results.runs.length, statuses: [...statuses].sort() }) + '\n')
   } finally {

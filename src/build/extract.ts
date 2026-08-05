@@ -23,7 +23,7 @@ export interface FileFacts {
 }
 
 const isTestPath = (relPath: string): boolean => {
-  if (relPath.startsWith('tests/')) return true
+  if (relPath.startsWith('test/') || relPath.startsWith('tests/')) return true
   if (relPath.includes('.test.')) return true
   if (relPath.includes('.spec.')) return true
 

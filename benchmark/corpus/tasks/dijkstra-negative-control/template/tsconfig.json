@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "outDir": "build",
+    "skipLibCheck": true
+  },
+  "files": ["dijkstra.ts", "node-ambient.d.ts"]
+}

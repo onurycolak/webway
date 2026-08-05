@@ -1,0 +1,12 @@
+{
+  "name": "cadence-jobs",
+  "version": "0.3.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Config-driven cron scheduling with queue-keyed worker dispatch. Zero runtime dependencies; driven entirely through an injected clock and queue harness.",
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && node --test dist/test/"
+  }
+}

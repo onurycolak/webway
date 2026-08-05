@@ -202,7 +202,21 @@ const run = async (root: string): Promise<void> => {
       log('graph at ' + graphPath + ' was built for ' + thatRoot + ' — rebuild here first (webway build), or run from that project')
       process.exit(1)
     }
+  } else if (!fs.existsSync(path.join(root, 'tsconfig.json'))) {
+    // Neither a graph to serve nor a tsconfig to build one from: refuse at startup instead of letting the
+    // keep-warm watcher spawn a doomed `webway build` on a tree the builtin extractor cannot read.
+    log('nothing to serve at ' + root + ' — no graph and no tsconfig.json; run your extractor (or webway build) first')
+    process.exit(1)
   }
+  // A foreign-extractor graph (SPEC.md): queries are served normally (the per-request gate stays the correctness
+  // floor), but keep-warm is the PRODUCER's job — `webway build` here would be a doomed TS build on a non-TS tree.
+  // Never execute a rebuild command read from graph data: rebuilding stays a human/extractor act.
+  const foreignExtractor = ((): string | null => {
+    try {
+      const ext = (JSON.parse(fs.readFileSync(graphPath, 'utf8')) as { meta?: { extractor?: { name?: unknown; version?: unknown } } }).meta?.extractor
+      return ext && typeof ext.name === 'string' && ext.name !== 'webway-ts' ? ext.name + (typeof ext.version === 'string' && ext.version ? '@' + ext.version : '') : null
+    } catch { return null }
+  })()
   platformGuard(sock)
   fs.mkdirSync(webwayDir(root), { recursive: true })
 
@@ -244,7 +258,8 @@ const run = async (root: string): Promise<void> => {
     // Always-on keep-warm, no flag. There is NO session invalidation hook: the session's per-request stat-pair reload is
     // the ONE reload mechanism — it covers watcher rebuilds, git-hook rebuilds, and manual `webway build` identically;
     // writeAtomic's tmp+rename means serving continues from the old graph until the rename lands (build.ts:159).
-    startWatcher(root)
+    if (foreignExtractor) log('keep-warm disabled: graph is extractor-owned (' + foreignExtractor + ') — rebuild with your extractor; queries still served and gated')
+    else startWatcher(root)
   })
 
   const shutdown = (): void => {
@@ -324,7 +339,7 @@ void (async (): Promise<void> => {
   const positional = args.slice(1).find((a) => !a.startsWith('--'))
   let root: string
   try {
-    root = resolveRoot(positional)
+    root = resolveRoot(positional) // resolveRoot accepts a graph-only root — the daemon serves graphs (SPEC.md)
   } catch (e) {
     process.stderr.write((e instanceof Error ? e.message : String(e)) + '\n')
     process.exit(1)

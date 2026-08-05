@@ -2,6 +2,8 @@ import * as fs from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { resolveRoot } from './root'
 import { runInit } from './init'
+import { runReview } from './review'
+import { runValidate } from './validate'
 import { graphJsonPath } from './paths'
 import { scriptCommand } from './runner'
 import { runQuery, DAEMON_VERBS } from './query/verbs'
@@ -9,13 +11,19 @@ import { GraphSession } from './query/session'
 import { tryDaemon, requireMode } from './query/client'
 
 // The graph lives with the project it describes (<root>/.webway); QROOT is that root resolved from cwd.
+// resolveRoot accepts an existing graph as a root marker — a conforming foreign-extractor graph (SPEC.md) is
+// queryable from inside its tree with no tsconfig anywhere.
 const QROOT = ((): string | null => { try { return resolveRoot() } catch { return null } })()
 const graphPath = QROOT ? graphJsonPath(QROOT) : ''
 
 const [, , cmd] = process.argv // rest moved into the verbs layer (argv is re-sliced for runQuery below)
 
+// validate is fully standalone (it checks a FILE against the contract — no project, no graph, no gate), so it
+// dispatches before the root guard: a foreign-extractor author must be able to run it from anywhere.
+if (cmd === 'validate') process.exit(runValidate(process.argv.slice(3)))
+
 if (!QROOT) {
-  process.stderr.write('webway: no tsconfig.json found walking up from ' + process.cwd() + ' — run from inside your project, or set WEBWAY_ROOT.\n')
+  process.stderr.write('webway: no .webway/webway.json or tsconfig.json found walking up from ' + process.cwd() + ' — run from inside your project, run your extractor (or webway build) first, or set WEBWAY_ROOT.\n')
   process.exit(1)
 }
 
@@ -45,6 +53,9 @@ if (cmd === 'reconcile') {
 }
 
 if (cmd === 'init') process.exit(runInit(QROOT))
+
+// review is a WRITER like init (files + client-relative paths): dispatched before the daemon path, never served.
+if (cmd === 'review') process.exit(runReview(process.argv.slice(3), QROOT))
 
 // The verbs layer renders the exact CLI bytes into { stdout, stderr, exit }; the entry only routes and flushes.
 // The daemon is a transparent accelerator: try it first, fall OPEN to direct runQuery on any absence/anomaly. The

@@ -1,0 +1,12 @@
+{
+  "_candidate": "SEAL-TIME PLACEHOLDER: the owner authors real boundary cases against the sealed mutation site and replaces this file before sealing. The compile block builds the TypeScript tree with the repository's vendored compiler into a temp directory ({out}) so the submitted sources are what gets tested.",
+  "compile": {
+    "tsc_argv": ["{node}", "node_modules/typescript/bin/tsc", "-p", ".", "--outDir", "{out}", "--noEmit", "false", "--declaration", "false", "--sourceMap", "false"],
+    "compiled_module": "REPLACED-AT-SEAL/path/to/module.js"
+  },
+  "module": null,
+  "export": "REPLACED_AT_SEAL",
+  "cases": [
+    { "args": [0], "expect": null }
+  ]
+}

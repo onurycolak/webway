@@ -36,7 +36,25 @@ export const indexGraph = (graph) => {
   const cycles = (graph.meta && graph.meta.cycles) || []
   for (let i = 0; i < cycles.length; i++) for (const cid of cycles[i]) cycleOf.set(cid, i)
 
-  return { graph, byId, kind, conf, typeOnly, adj: graph.adjacency || {}, symbolsByFile, cycleOf }
+  // A conforming producer may omit adjacency (SPEC.md): derive it exactly as assembly does — edge-order fold,
+  // Set-dedup — so an adjacency-less graph answers byte-identically to one that shipped it. The old `|| {}`
+  // fallback made such graphs answer EMPTILY (blast finds nobody): silent-wrong, worse than a crash.
+  let adj = graph.adjacency
+  if (!adj) {
+    adj = {}
+    const ensure = (id) => (adj[id] ??= { dependsOn: [], dependedOnBy: [] })
+    for (const e of graph.edges) {
+      if (e.from === e.to) continue
+      ensure(e.from).dependsOn.push(e.to)
+      ensure(e.to).dependedOnBy.push(e.from)
+    }
+    for (const v of Object.values(adj)) {
+      v.dependsOn = [...new Set(v.dependsOn)]
+      v.dependedOnBy = [...new Set(v.dependedOnBy)]
+    }
+  }
+
+  return { graph, byId, kind, conf, typeOnly, adj, symbolsByFile, cycleOf }
 }
 
 // CODE fan-in = how many DISTINCT DEPENDENT FILES break if you change id, EXCLUDING tests. After symbol-level

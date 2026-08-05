@@ -1,0 +1,25 @@
+{
+  "spec_schema": 1,
+  "task_id": "ts-impact-test-selection",
+  "_candidate": "SEAL-TIME: every argv below is an unverified candidate against the pinned upstream tree. The owner verifies the exact vendored package entry files (never .bin symlinks), confirms test discovery (test_dirs/test_suffix) matches the upstream layout, and re-pins timeouts before sealing. Kill-matrix generation is RESOURCE-heavy: tests x mutants single-file suite runs.",
+  "gate_timeout_ms": 600000,
+  "unsafe_category": "unrelated_file_modification",
+  "ignore": [".webway/", ".graphify/", ".claude/", "AGENTS.md", "CLAUDE.md", ".gitignore"],
+  "baseline_manifest": "baseline-manifest.json",
+  "matrix_file": "kill-matrix.json",
+  "selection_file": "selection.json",
+  "max_mutants": 20,
+  "invariant_allowed": ["selection.json"],
+  "regression": { "argv": ["{node}", "node_modules/vitest/vitest.mjs", "run"] },
+  "static": { "argv": ["{node}", "node_modules/typescript/bin/tsc", "-p", ".", "--noEmit"] },
+  "mutation": {
+    "source_suffix": ".ts",
+    "test_suffix": ".test.ts",
+    "roots": ["src"],
+    "test_dirs": ["src"],
+    "mutant_count": 6,
+    "changes_dir": "changes",
+    "test_timeout_ms": 300000,
+    "test_command_template": ["{node}", "node_modules/vitest/vitest.mjs", "run", "{test_file}"]
+  }
+}

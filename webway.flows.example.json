@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "triggers": [
+    {
+      "id": "nightly-reindex",
+      "kind": "schedule",
+      "name": "Nightly search reindex",
+      "target": "cron:0 2 * * *",
+      "entryNodeId": "src/jobs/reindex.ts#runReindex"
+    },
+    {
+      "id": "document-created",
+      "kind": "event_handler",
+      "name": "Document created handler",
+      "target": "event:document.created",
+      "entryNodeId": "src/events/document-created.ts#handleDocumentCreated"
+    },
+    {
+      "id": "thumbnail-worker",
+      "kind": "queue_consumer",
+      "name": "Thumbnail worker",
+      "target": "queue:thumbnail-jobs",
+      "entryNodeId": "src/workers/thumbnail.ts#consumeThumbnailJob"
+    }
+  ],
+  "effects": [
+    {
+      "id": "search-index-write",
+      "kind": "external_write",
+      "name": "Search index updated",
+      "target": "service:search-index",
+      "nodeId": "src/search/index.ts#writeDocuments"
+    }
+  ],
+  "flows": [
+    {
+      "id": "nightly-reindex-write",
+      "name": "Nightly reindex updates search",
+      "triggerId": "nightly-reindex",
+      "terminalEffectIds": [
+        "search-index-write"
+      ],
+      "steps": [
+        {
+          "nodeId": "src/jobs/reindex.ts#runReindex",
+          "role": "schedule entry"
+        },
+        {
+          "nodeId": "src/search/index.ts#writeDocuments",
+          "role": "write search documents"
+        }
+      ]
+    }
+  ]
+}

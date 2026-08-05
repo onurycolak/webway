@@ -1,0 +1,22 @@
+{
+  "adapter_schema": 1,
+  "condition": "plain",
+  "product_binary": null,
+  "setup_commands": [
+    [
+      "npm",
+      "ci"
+    ]
+  ],
+  "index_commands": [],
+  "version_probe": [],
+  "expected_identity": {
+    "name": "ordinary-tools",
+    "version": "none",
+    "commit": "baseline"
+  },
+  "workflow_surface": "none",
+  "mcp_config": null,
+  "index_artifact_paths": [],
+  "note": "Control arm: no product; version_probe is empty because there is no product binary to attest."
+}

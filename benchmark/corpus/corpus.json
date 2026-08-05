@@ -1,0 +1,19 @@
+{
+  "corpus_schema": 1,
+  "status": "unsealed_candidate",
+  "tasks": [
+    "ts-localization-repair",
+    "ts-impact-test-selection",
+    "ts-result-union-migration",
+    "flow-cron-queue-repair",
+    "dijkstra-negative-control"
+  ],
+  "product_artifact_ignore": [
+    ".webway/",
+    ".graphify/",
+    ".claude/",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".gitignore"
+  ]
+}

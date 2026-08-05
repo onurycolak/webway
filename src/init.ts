@@ -30,13 +30,14 @@ export const runInit = (root: string): number => {
     '- `webway blast <file-or-symbol>` — who breaks if you change it (`--why <dep>` shows the evidence chain). Run at PLAN time, before editing.',
     '- `webway tests <file-or-symbol>` — which test files exercise it, transitively.',
     '- `webway impact` — union blast of everything changed since the last build (`--staged`, `--since <ref>`). Run before committing; run the tests it lists.',
+    '- `webway context --budget-bytes 12000 [--id <exact-id> ...|--staged|--since <ref>]` — one bounded machine packet with scope, blast/deps evidence, mandatory affected tests, and matching Flow facts.',
     '- `webway deps <id>` / `webway path <from> <to>` — what it needs / the evidence a link is real.',
     '- `webway untested [dir]` / `webway cycles` — test gaps and dependency cycles.',
     '- `webway dead` — exported symbols with no known references: deletion candidates, caveated (verify before deleting).',
     '- `webway reconcile` — full drift-free rebuild. Routine refresh is `webway build` (incremental: re-derives only changed files + affected dependents). Don\'t re-check blast after every edit.',
     '',
     '`--json` wraps every answer as { v, freshness, answer } for machine use. Substring ids resolve when unique.',
-    '- MCP: `claude mcp add webway -- webway mcp` exposes blast/deps/tests/impact/node/find/untested/dead/cycles/stats as tools (same JSON envelope; nonzero exits become tool errors).',
+    '- MCP: `claude mcp add webway -- webway mcp` exposes the change-loop tools plus bounded `context` and evidence-backed `entries`/`flows` (same JSON envelope; nonzero exits become tool errors).',
   ].join('\n')
   const FRAGMENT = BEGIN + '\n' + body + '\n' + END
 

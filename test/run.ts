@@ -9,21 +9,30 @@ import * as path from 'node:path'
 import * as os from 'node:os'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { checkFreshness } from '../src/freshness'
-import { isIgnoredSource } from '../src/manifest'
+import { isIgnoredSource, buildManifest } from '../src/manifest'
 import { daemonSockPath, daemonPidPath } from '../src/paths'
 import { writeViewerHtml, stripModuleExports } from '../src/inline-viewer'
 import { computeCycles } from '../src/scc'
 import * as core from '../src/graph-core.mjs'
+import { buildProjectViewModel } from '../src/project-view.mjs'
 import { propagate } from '../src/build/plan'
 import type { FileFacts } from '../src/build/extract'
 import type { GEdge } from '../src/schema'
 import { runQuery } from '../src/query/verbs'
 import { GraphSession } from '../src/query/session'
+import { computeContinuityKey } from '../src/continuity'
+import { buildFlowAtlas, computeFlowContinuityKey, FLOW_TRIGGER_KINDS, graphArtifactFingerprint, loadFlowAtlas, validateFlowAtlas, writeFlowAtlas } from '../src/flow'
+import type { Graph } from '../src/schema'
+import { compileContextPacket } from '../src/context-packet'
 
 const TOOL_DIR = path.resolve(__dirname, '..')
 const FIXTURE_SRC = path.join(__dirname, 'fixture')
 const tsxBin = path.join(TOOL_DIR, 'node_modules', '.bin', 'tsx') // webway's own tsx (self-contained test)
-const WORK = path.join(os.tmpdir(), 'webway-fixture-test')
+// Per-process WORK dir: two concurrent suite runs (CI matrix, a human + an agent) must never share trees —
+// a fixed path made them rmSync each other mid-run (observed as phantom incremental/daemon failures).
+// The base is deliberately SHORT: daemon sockets live at <tree>/.webway/daemon.sock and macOS caps a unix
+// socket path (sun_path) at 104 bytes — a longer base broke every daemon test at bind time.
+const WORK = path.join(os.tmpdir(), 'ww-' + process.pid)
 const FIXTURE = path.join(WORK, 'fixture')
 const OUT = path.join(WORK, 'out')
 
@@ -60,7 +69,9 @@ fs.mkdirSync(OUT, { recursive: true })
 execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), FIXTURE], { env: { ...process.env, WEBWAY_OUT: OUT }, stdio: 'pipe' })
 
 const graph = JSON.parse(fs.readFileSync(path.join(OUT, 'webway.json'), 'utf8'))
+const initialFlow = JSON.parse(fs.readFileSync(path.join(OUT, 'flow.json'), 'utf8'))
 const ix = core.indexGraph(graph)
+const projectView = buildProjectViewModel(graph, initialFlow)
 const byId = new Map(graph.nodes.map((n: { id: string }) => [n.id, n]))
 const edgeSet = new Set(graph.edges.map((e: { from: string; to: string; kind: string; confidence: string }) => e.from + '>' + e.to + '|' + e.kind + '|' + e.confidence))
 const node = (id: string): { kind: string; testedHow: string; tested: boolean; isTest: boolean } => {
@@ -69,6 +80,17 @@ const node = (id: string): { kind: string; testedHow: string; tested: boolean; i
   return n as { kind: string; testedHow: string; tested: boolean; isTest: boolean }
 }
 const hasEdge = (from: string, to: string, kind: string, conf: string): boolean => edgeSet.has(from + '>' + to + '|' + kind + '|' + conf)
+
+const packetFreshness = {
+  continuityOk: true,
+  mustRebuild: false,
+  fresh: true,
+  changed: [] as string[],
+  added: [] as string[],
+  deleted: [] as string[],
+  total: 0,
+  continuity: 'verified' as const,
+}
 
 process.stdout.write('\nwebway fixture suite\n\nextraction:\n')
 
@@ -83,6 +105,1071 @@ check('imports edge is EXACT (consumer -> core)', () => ok(hasEdge('src/consumer
 check('calls edge is INFERRED (useCore -> coreFn)', () => ok(hasEdge('src/consumer.ts#useCore', 'src/core.ts#coreFn', 'calls', 'inferred'), 'useCore->coreFn calls/inferred'))
 check('file test edge is EXACT (test -> core.ts)', () => ok(hasEdge('test/core.test.ts', 'src/core.ts', 'tests', 'exact'), 'test->core file tests/exact'))
 check('symbol test edge is INFERRED (test -> coreFn)', () => ok(hasEdge('test/core.test.ts', 'src/core.ts#coreFn', 'tests', 'inferred'), 'test->coreFn symbol tests/inferred'))
+
+process.stdout.write('\nFlow Atlas v1 (semantic facts stay separate and honest):\n')
+check('human project model preserves structural areas and bounds only the initial area inventory', () => {
+  ok(projectView.summary.areas > 0, 'at least one structural area')
+  ok(projectView.primaryAreaIds.length <= 16, 'first-paint area inventory has a hard upper bound')
+  eq(new Set(projectView.primaryAreaIds).size, projectView.primaryAreaIds.length, 'initial area ids are unique')
+  eq(projectView.summary.primaryAreas, projectView.primaryAreaIds.length, 'initial area count agrees')
+  eq(projectView.summary.hiddenAreas, projectView.summary.areas - projectView.primaryAreaIds.length, 'remaining areas stay explicit')
+  ok(projectView.summary.areaRelationships <= projectView.summary.imports, 'area relationships aggregate file imports')
+  ok(projectView.areas.every((area) => area.files.length === area.fileCount), 'area file totals agree')
+})
+check('human project model keeps areas beyond first paint instead of changing topology', () => {
+  const nodes = Array.from({ length: 18 }, (_, i) => {
+    const file = 'area-' + String(i).padStart(2, '0') + '/index.ts'
+    return { id: file, kind: 'file', name: 'index.ts', file, dir: file.slice(0, file.indexOf('/')), module: '', line: 1, exported: true, isTest: false, tested: false, testedHow: 'none' }
+  })
+  const model = buildProjectViewModel({ meta: {}, nodes, edges: [], adjacency: {} } as unknown as Graph, null)
+  eq(model.summary.areas, 18, 'every source area remains represented')
+  eq(model.primaryAreaIds.length, 16, 'only initial navigation is bounded')
+  eq(model.summary.hiddenAreas, 2, 'remaining areas are disclosed')
+  ok(!model.areas.some((area) => area.name === 'other paths'), 'no synthetic roll-up area rewrites topology')
+})
+check('human project model deduplicates imports and preserves direct-dependent provenance', () => {
+  const file = (id: string) => ({ id, kind: 'file', name: path.basename(id), file: id, dir: path.dirname(id), module: '', line: 1, exported: true, isTest: false, tested: false, testedHow: 'none' })
+  const model = buildProjectViewModel({
+    meta: {}, nodes: [file('app/a.ts'), file('lib/b.ts')], adjacency: {},
+    edges: [
+      { from: 'app/a.ts', to: 'lib/b.ts', kind: 'imports', confidence: 'inferred' },
+      { from: 'app/a.ts', to: 'lib/b.ts', kind: 'imports', confidence: 'inferred' },
+      { from: 'app/a.ts', to: 'lib/b.ts', kind: 'imports', confidence: 'exact' },
+    ],
+  } as unknown as Graph, null)
+  eq(model.summary.imports, 1, 'duplicate imports collapse to one file pair')
+  eq(model.relationships[0]?.count, 1, 'area relationship count is not inflated')
+  const target = model.areas.flatMap((area) => area.files).find((row) => row.file === 'lib/b.ts')
+  eq(target?.directDependents, 1, 'one direct dependent source file')
+  eq(target?.possibleDependents, 0, 'exact evidence supersedes inferred evidence for the same pair')
+})
+check('human project model preserves runtime unknowns instead of promoting imports', () => {
+  eq(projectView.entries, [], 'fixture has no known entry')
+  eq(projectView.flows, [], 'structural imports did not become runtime flows')
+  eq(projectView.knowledge.effects, 'unavailable', 'unknown effects stay unavailable')
+  eq(projectView.knowledge.flows, 'unavailable', 'unknown end-to-end flows stay unavailable')
+})
+check('build emits a valid separate flow.json with unavailable coverage, not fabricated entries', () => {
+  eq(validateFlowAtlas(initialFlow, graph as Graph), [], 'generated overlay validation')
+  eq(initialFlow.schemaVersion, 1, 'flow schema')
+  eq(initialFlow.flowContinuityKey, computeFlowContinuityKey(TOOL_DIR), 'overlay records the current Flow Atlas rules')
+  eq(initialFlow.flowContinuityKey.length, 64, 'flow continuity is a sha256')
+  eq(initialFlow.triggers, [], 'fixture package has no bin declarations')
+  eq(initialFlow.coverage.triggerKinds.cli_command.status, 'partial', 'package bin was scanned without claiming all CLI registrations')
+  eq(initialFlow.coverage.triggerKinds.cli_command.count, 0, 'no package bin declarations')
+  eq(initialFlow.coverage.triggerKinds.http_route.status, 'unavailable', 'HTTP routes were not scanned')
+  eq(initialFlow.coverage.effects.status, 'unavailable', 'effects unavailable is explicit')
+  eq(initialFlow.flows, [], 'imports must not be relabeled as application flows')
+})
+
+const FLOW_TREE = path.join(WORK, 'flow-atlas')
+fs.cpSync(FIXTURE_SRC, FLOW_TREE, { recursive: true })
+const flowGraph = JSON.parse(JSON.stringify(graph)) as Graph
+flowGraph.meta.root = FLOW_TREE
+const flowPackagePath = path.join(FLOW_TREE, 'package.json')
+const flowPackage = JSON.parse(fs.readFileSync(flowPackagePath, 'utf8')) as Record<string, unknown>
+flowPackage.bin = { fixture: 'src/entrypoint.ts' }
+fs.writeFileSync(flowPackagePath, JSON.stringify(flowPackage))
+const flowAtlas = buildFlowAtlas(FLOW_TREE, flowGraph)
+const resolvedProjectView = buildProjectViewModel(flowGraph, flowAtlas)
+
+check('package bin adapter emits one exact CLI entry and resolves its structural target', () => {
+  eq(flowAtlas.triggers.length, 1, 'one CLI trigger')
+  eq(flowAtlas.triggers[0]?.kind, 'cli_command', 'trigger kind')
+  eq(flowAtlas.triggers[0]?.name, 'fixture', 'command name')
+  eq(flowAtlas.triggers[0]?.entryNodeId, 'src/entrypoint.ts', 'resolved graph node')
+  eq(flowAtlas.facts[0]?.evidence.class, 'exact', 'package declaration evidence')
+  eq(flowAtlas.triggers[0]?.gapIds, [], 'resolved declaration has no target gap')
+  eq(flowAtlas.coverage.flows.status, 'unavailable', 'one entry is not falsely called an end-to-end flow')
+})
+check('human project model stops or connects entry boundaries according to structural evidence', () => {
+  eq(resolvedProjectView.entries.length, 1, 'one entry shown')
+  eq(resolvedProjectView.entries[0]?.entryNodeId, 'src/entrypoint.ts', 'resolved entry connects to structural evidence')
+  eq(resolvedProjectView.entries[0]?.evidence, ['exact'], 'entry evidence remains exact')
+  eq(resolvedProjectView.flows, [], 'resolved entry alone is not called a complete runtime flow')
+})
+
+const NEXT_TREE = path.join(WORK, 'next-atlas')
+const NEXT_OUT = path.join(WORK, 'next-out')
+fs.cpSync(FIXTURE_SRC, NEXT_TREE, { recursive: true })
+fs.mkdirSync(path.join(NEXT_TREE, 'app', '(dashboard)', 'reports', '[id]'), { recursive: true })
+fs.mkdirSync(path.join(NEXT_TREE, 'app', 'api', 'health'), { recursive: true })
+fs.mkdirSync(path.join(NEXT_TREE, 'src', 'app', 'shadow'), { recursive: true })
+const nextPackagePath = path.join(NEXT_TREE, 'package.json')
+const nextPackage = JSON.parse(fs.readFileSync(nextPackagePath, 'utf8')) as Record<string, unknown>
+nextPackage.dependencies = { next: '^16.0.0' }
+fs.writeFileSync(nextPackagePath, JSON.stringify(nextPackage))
+const nextTsconfigPath = path.join(NEXT_TREE, 'tsconfig.json')
+const nextTsconfig = JSON.parse(fs.readFileSync(nextTsconfigPath, 'utf8')) as Record<string, unknown>
+nextTsconfig.include = ['src/**/*.ts', 'test/**/*.ts', 'app/**/*.ts', 'instrumentation.ts']
+fs.writeFileSync(nextTsconfigPath, JSON.stringify(nextTsconfig))
+fs.writeFileSync(path.join(NEXT_TREE, 'app', '(dashboard)', 'reports', '[id]', 'page.ts'), 'export default function ReportPage() { return null }\n')
+fs.writeFileSync(path.join(NEXT_TREE, 'app', 'api', 'health', 'route.ts'), 'export function GET() { return null }\nexport const POST = () => null\n')
+fs.writeFileSync(path.join(NEXT_TREE, 'src', 'app', 'shadow', 'page.ts'), 'export default function ShadowPage() { return null }\n')
+fs.writeFileSync(path.join(NEXT_TREE, 'instrumentation.ts'), 'export function register() {}\n')
+fs.writeFileSync(path.join(NEXT_TREE, 'webway.flows.json'), JSON.stringify({
+  schemaVersion: 1,
+  triggers: [{ id: 'reviewed-health', kind: 'http_route', name: 'Reviewed health route', target: 'GET /api/health', entryNodeId: 'app/api/health/route.ts#GET' }],
+  effects: [],
+  flows: [],
+}))
+fs.mkdirSync(NEXT_OUT, { recursive: true })
+execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), NEXT_TREE], { env: { ...process.env, WEBWAY_OUT: NEXT_OUT }, stdio: 'pipe' })
+const nextGraph = JSON.parse(fs.readFileSync(path.join(NEXT_OUT, 'webway.json'), 'utf8')) as Graph
+const nextAtlas = JSON.parse(fs.readFileSync(path.join(NEXT_OUT, 'flow.json'), 'utf8'))
+
+check('Next.js adapter emits route groups, method handlers and instrumentation as inferred entries', () => {
+  eq(validateFlowAtlas(nextAtlas, nextGraph), [], 'Next.js overlay validation')
+  eq(nextAtlas.triggers.filter((trigger: { kind: string }) => trigger.kind === 'ui_route').map((trigger: { name: string }) => trigger.name), ['/reports/[id]'], 'route group removed and dynamic segment preserved')
+  ok(!nextAtlas.inputs.some((input: { file: string }) => input.file === 'src/app/shadow/page.ts'), 'root app/ takes precedence over src/app/')
+  eq(nextAtlas.triggers.filter((trigger: { kind: string }) => trigger.kind === 'http_route').map((trigger: { name: string }) => trigger.name).sort(), ['GET /api/health', 'POST /api/health', 'Reviewed health route'], 'framework and reviewed HTTP declarations merge without overwriting each other')
+  eq(nextAtlas.triggers.filter((trigger: { kind: string }) => trigger.kind === 'app_boot').map((trigger: { entryNodeId: string }) => trigger.entryNodeId), ['instrumentation.ts#register'], 'instrumentation register resolved')
+  const nextFacts = nextAtlas.facts.filter((fact: { evidence: { extractor: string } }) => fact.evidence.extractor === 'next-app-router@1')
+  ok(nextFacts.every((fact: { evidence: { class: string } }) => fact.evidence.class === 'inferred'), 'framework conventions stay inferred and named')
+  ok(nextAtlas.facts.some((fact: { evidence: { class: string; extractor: string } }) => fact.evidence.class === 'declared' && fact.evidence.extractor === 'webway-declarations@1'), 'reviewed overlap stays declared instead of being relabeled inferred')
+  eq(nextAtlas.coverage.triggerKinds.ui_route.status, 'partial', 'UI route scope is partial')
+  eq(nextAtlas.coverage.triggerKinds.http_route.count, 3, 'merged HTTP coverage count follows the combined catalog')
+  ok(nextAtlas.coverage.triggerKinds.http_route.reason.includes('App/pages') && nextAtlas.coverage.triggerKinds.http_route.reason.includes('webway.flows.json'), 'merged coverage preserves both adapter boundaries')
+  eq(nextAtlas.coverage.effects.status, 'partial', 'a present declaration file scans effects without claiming completeness')
+  eq(nextAtlas.coverage.effects.count, 0, 'entry declarations do not invent effects')
+  eq(nextAtlas.flows, [], 'entry extraction does not invent end-to-end flows')
+})
+check('Next.js semantic inputs are unique and canonically sorted', () => {
+  const files = nextAtlas.inputs.map((input: { file: string }) => input.file)
+  eq(files, [...files].sort(), 'semantic inputs sorted')
+  eq(new Set(files).size, files.length, 'semantic inputs unique')
+  for (const expected of ['app/(dashboard)/reports/[id]/page.ts', 'app/api/health/route.ts', 'instrumentation.ts', 'package.json', 'webway.flows.json']) ok(files.includes(expected), 'input includes ' + expected)
+})
+
+const DECLARED_TREE = path.join(WORK, 'declared-flow-atlas')
+const DECLARED_OUT = path.join(DECLARED_TREE, '.webway')
+fs.cpSync(FIXTURE_SRC, DECLARED_TREE, { recursive: true })
+const declaredGraph = JSON.parse(JSON.stringify(graph)) as Graph
+declaredGraph.meta.root = DECLARED_TREE
+const declaredPath = path.join(DECLARED_TREE, 'webway.flows.json')
+const declaredDocument = {
+  schemaVersion: 1,
+  // Reverse order proves the compiler, not authoring order, owns canonical output.
+  triggers: [...FLOW_TRIGGER_KINDS].reverse().map((kind, index) => ({
+    id: 'entry-' + kind,
+    kind,
+    name: kind + ' entry',
+    target: kind + ':example',
+    entryNodeId: kind === 'schedule' ? 'src/entrypoint.ts' : index % 2 ? 'src/consumer.ts#useCore' : 'src/core.ts#coreFn',
+  })),
+  effects: [{ id: 'database-write', kind: 'database_write', name: 'Persist result', target: 'database:results', nodeId: 'src/core.ts#coreFn' }],
+  flows: [{
+    id: 'scheduled-result',
+    name: 'Scheduled result write',
+    triggerId: 'entry-schedule',
+    terminalEffectIds: ['database-write'],
+    steps: [
+      { nodeId: 'src/entrypoint.ts', role: 'schedule boundary' },
+      { nodeId: 'src/core.ts#coreFn', role: 'persist result' },
+    ],
+  }],
+}
+fs.writeFileSync(declaredPath, JSON.stringify(declaredDocument))
+const declaredAtlas = buildFlowAtlas(DECLARED_TREE, declaredGraph)
+
+check('reviewed declarations cover every trigger kind and emit only declared semantic evidence', () => {
+  eq(validateFlowAtlas(declaredAtlas, declaredGraph), [], 'reviewed declaration atlas validates')
+  eq(declaredAtlas.triggers.length, FLOW_TRIGGER_KINDS.length, 'one reviewed declaration for every trigger kind')
+  for (const kind of FLOW_TRIGGER_KINDS) {
+    eq(declaredAtlas.triggers.filter((trigger) => trigger.kind === kind).length, 1, kind + ' declaration emitted')
+    eq(declaredAtlas.coverage.triggerKinds[kind].status, 'partial', kind + ' coverage stays explicitly partial')
+    eq(declaredAtlas.coverage.triggerKinds[kind].count, 1, kind + ' merged count is exact')
+  }
+  ok(declaredAtlas.triggers.some((trigger) => trigger.kind === 'webhook'), 'general declaration surface includes webhooks')
+  ok(declaredAtlas.triggers.some((trigger) => trigger.kind === 'ci_job'), 'general declaration surface includes CI jobs')
+  ok(declaredAtlas.facts.every((fact) => fact.evidence.class === 'declared' && fact.evidence.extractor === 'webway-declarations@1'), 'declarations never masquerade as exact or observed evidence')
+  eq(declaredAtlas.extractors.some((extractor) => extractor.name === 'webway-declarations'), true, 'adapter identity is recorded')
+  eq(declaredAtlas.inputs.find((input) => input.file === 'webway.flows.json')?.state, 'present', 'reviewed sidecar is a freshness input')
+  eq(declaredAtlas.triggers.map((trigger) => trigger.id), [...declaredAtlas.triggers.map((trigger) => trigger.id)].sort(), 'triggers are canonical by id')
+})
+
+check('human project model consumes a populated atlas: entries, one complete flow, partial knowledge', () => {
+  const populated = buildProjectViewModel(declaredGraph, declaredAtlas)
+  eq(populated.entries.length, FLOW_TRIGGER_KINDS.length, 'one human entry per reviewed declaration')
+  ok(populated.entries.every((entry: { evidence: string[] }) => entry.evidence.includes('declared')), 'entries carry the declared evidence class')
+  eq(populated.flows.length, 1, 'the complete authored flow reaches the human model')
+  eq(populated.knowledge.scannedKinds, [], 'declarations never claim fully-scanned coverage')
+  eq(populated.knowledge.partialKinds.length, FLOW_TRIGGER_KINDS.length, 'every declared kind reports partial, not scanned')
+  eq(populated.knowledge.unavailableKinds, [], 'no kind is misreported unavailable when the adapter ran')
+  eq(populated.knowledge.flows, 'partial', 'flow knowledge stays partial')
+  ok(!!populated.selectedArea, 'an entry-bearing area is preselected')
+  const selected = populated.areas.find((area: { id: string }) => area.id === populated.selectedArea)
+  ok(!!selected && selected.entryCount > 0, 'the preselected area actually carries entries')
+})
+
+check('reviewed complete flows preserve only the explicitly ordered entry-to-effect path', () => {
+  eq(declaredAtlas.effects.length, 1, 'one observable effect')
+  eq(declaredAtlas.coverage.effects.status, 'partial', 'effect declarations do not claim the entire application')
+  eq(declaredAtlas.flows.length, 1, 'one complete declared flow')
+  eq(declaredAtlas.coverage.flows.status, 'partial', 'flow declarations do not claim the entire application')
+  const flow = declaredAtlas.flows[0]!
+  eq(flow.steps.map((step) => step.nodeId), ['src/entrypoint.ts', 'src/core.ts#coreFn'], 'only authored steps are emitted; graph dependencies add nothing')
+  eq(flow.steps.map((step) => step.evidence), ['declared', 'declared'], 'each ordered step retains declaration evidence')
+  eq(flow.steps[0]?.nodeId, declaredAtlas.triggers.find((trigger) => trigger.id === flow.triggerId)?.entryNodeId, 'flow starts at its trigger binding')
+  eq(flow.steps.at(-1)?.nodeId, declaredAtlas.effects.find((effect) => flow.terminalEffectIds.includes(effect.id))?.nodeId, 'flow ends at its terminal effect binding')
+})
+
+check('unresolved reviewed endpoints stay visible as gaps and cannot become complete flows', () => {
+  const invalidDocument = {
+    schemaVersion: 1,
+    triggers: [{ id: 'missing-trigger', kind: 'schedule', name: 'Missing schedule', target: 'cron:* * * * *', entryNodeId: 'src/missing.ts#run' }],
+    effects: [{ id: 'missing-effect', kind: 'external_call', name: 'Missing sink', target: 'service:missing', nodeId: 'src/missing.ts#send' }],
+    flows: [{ id: 'missing-flow', name: 'Missing flow', triggerId: 'missing-trigger', terminalEffectIds: ['missing-effect'], steps: [{ nodeId: 'src/missing.ts#run', role: 'run' }, { nodeId: 'src/missing.ts#send', role: 'send' }] }],
+  }
+  fs.writeFileSync(declaredPath, JSON.stringify(invalidDocument))
+  const invalidAtlas = buildFlowAtlas(DECLARED_TREE, declaredGraph)
+  eq(validateFlowAtlas(invalidAtlas, declaredGraph), [], 'withheld flow plus explicit gaps remains a valid atlas')
+  eq(invalidAtlas.triggers[0]?.entryNodeId, undefined, 'missing trigger node is not fabricated')
+  eq(invalidAtlas.effects[0]?.nodeId, undefined, 'missing effect node is not fabricated')
+  eq(invalidAtlas.flows, [], 'flow with unresolved endpoints is withheld')
+  ok(invalidAtlas.gaps.some((gap) => gap.kind === 'unresolved_structural_target' && gap.subjectId?.startsWith('trigger:')), 'trigger target gap is explicit')
+  ok(invalidAtlas.gaps.some((gap) => gap.kind === 'unresolved_structural_target' && gap.subjectId?.startsWith('effect:')), 'effect target gap is explicit')
+  ok(invalidAtlas.gaps.some((gap) => gap.kind === 'malformed_declaration' && gap.explanation.includes('withheld')), 'withheld flow explains why')
+  eq(invalidAtlas.coverage.flows.omitted, 1, 'withheld flow is counted')
+  fs.writeFileSync(declaredPath, JSON.stringify(declaredDocument))
+})
+
+check('reviewed declaration freshness tracks both content drift and absent-to-present changes', () => {
+  fs.mkdirSync(DECLARED_OUT, { recursive: true })
+  writeFlowAtlas(DECLARED_TREE, declaredGraph, DECLARED_OUT)
+  eq(loadFlowAtlas(DECLARED_TREE, declaredGraph).status, 'available', 'current reviewed declarations are available')
+  fs.writeFileSync(declaredPath, JSON.stringify({ ...declaredDocument, flows: [] }))
+  eq(loadFlowAtlas(DECLARED_TREE, declaredGraph).status, 'stale', 'reviewed declaration content drift is stale')
+  fs.writeFileSync(declaredPath, JSON.stringify(declaredDocument))
+
+  const absentTree = path.join(WORK, 'declared-flow-absent')
+  const absentOut = path.join(absentTree, '.webway')
+  fs.cpSync(FIXTURE_SRC, absentTree, { recursive: true })
+  fs.mkdirSync(absentOut, { recursive: true })
+  const absentGraph = JSON.parse(JSON.stringify(graph)) as Graph
+  absentGraph.meta.root = absentTree
+  writeFlowAtlas(absentTree, absentGraph, absentOut)
+  fs.writeFileSync(path.join(absentTree, 'webway.flows.json'), JSON.stringify({ schemaVersion: 1, triggers: [], effects: [], flows: [] }))
+  eq(loadFlowAtlas(absentTree, absentGraph).status, 'stale', 'the first reviewed declaration file invalidates an absent-input overlay')
+})
+
+check('a malformed declaration document yields a named gap and partial-zero coverage, never facts', () => {
+  try {
+    for (const [label, body] of [
+      ['unparseable JSON', '{nope'],
+      ['wrong schemaVersion', JSON.stringify({ ...declaredDocument, schemaVersion: 2 })],
+      ['wrong shape', JSON.stringify({ schemaVersion: 1, triggers: 'nope', effects: [], flows: [] })],
+    ] as const) {
+      fs.writeFileSync(declaredPath, body)
+      const atlas = buildFlowAtlas(DECLARED_TREE, declaredGraph)
+      eq(validateFlowAtlas(atlas, declaredGraph), [], label + ': the emitted atlas itself still validates')
+      ok(atlas.gaps.some((gap) => gap.id === 'gap:declared-document' && gap.kind === 'malformed_declaration'), label + ': document-level gap emitted')
+      eq(atlas.facts.filter((fact) => fact.evidence.extractor === 'webway-declarations@1').length, 0, label + ': no declared fact is invented')
+      eq(atlas.flows, [], label + ': no flow is invented')
+      eq(atlas.coverage.flows.status, 'partial', label + ': coverage stays partial with a reason')
+      ok((atlas.coverage.flows.reason || '').includes('malformed') || (atlas.coverage.flows.reason || '').includes('invalid'), label + ': coverage reason names the malformation')
+    }
+  } finally {
+    fs.writeFileSync(declaredPath, JSON.stringify(declaredDocument))
+  }
+})
+
+check('a flow step that does not resolve to a code node withholds the flow at both layers', () => {
+  try {
+    const broken = JSON.parse(JSON.stringify(declaredDocument)) as typeof declaredDocument
+    broken.flows[0]!.steps[1] = { nodeId: 'src/missing.ts#nope', role: 'persist result' }
+    fs.writeFileSync(declaredPath, JSON.stringify(broken))
+    const atlas = buildFlowAtlas(DECLARED_TREE, declaredGraph)
+    eq(atlas.flows, [], 'builder withholds the flow with an unresolvable step')
+    eq(atlas.coverage.flows.omitted, 1, 'withheld flow is counted')
+    ok(atlas.gaps.some((gap) => gap.kind === 'malformed_declaration' && gap.explanation.includes('src/missing.ts#nope')), 'gap names the unresolvable step node')
+
+    const corrupted = JSON.parse(JSON.stringify(declaredAtlas))
+    corrupted.flows[0].steps[1].nodeId = 'src/missing.ts#nope'
+    ok(validateFlowAtlas(corrupted, declaredGraph).length > 0, 'validator rejects a persisted flow step that does not resolve in webway.json')
+  } finally {
+    fs.writeFileSync(declaredPath, JSON.stringify(declaredDocument))
+  }
+})
+
+const buildNextFixture = (name: string, sources: Record<string, string>) => {
+  const tree = path.join(WORK, name)
+  const out = path.join(WORK, name + '-out')
+  fs.cpSync(FIXTURE_SRC, tree, { recursive: true })
+  const pkgPath = path.join(tree, 'package.json')
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as Record<string, unknown>
+  pkg.dependencies = { next: '^16.0.0' }
+  fs.writeFileSync(pkgPath, JSON.stringify(pkg))
+  const tsconfigPath = path.join(tree, 'tsconfig.json')
+  const tsconfig = JSON.parse(fs.readFileSync(tsconfigPath, 'utf8')) as Record<string, unknown>
+  tsconfig.include = ['src/**/*.ts', 'test/**/*.ts', 'app/**/*.ts', 'pages/**/*.ts', '*.ts']
+  fs.writeFileSync(tsconfigPath, JSON.stringify(tsconfig))
+  for (const [file, content] of Object.entries(sources)) {
+    fs.mkdirSync(path.dirname(path.join(tree, file)), { recursive: true })
+    fs.writeFileSync(path.join(tree, file), content)
+  }
+  fs.mkdirSync(out, { recursive: true })
+  execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), tree], { env: { ...process.env, WEBWAY_OUT: out }, stdio: 'pipe' })
+  const fixtureGraph = JSON.parse(fs.readFileSync(path.join(out, 'webway.json'), 'utf8')) as Graph
+  const atlas = JSON.parse(fs.readFileSync(path.join(out, 'flow.json'), 'utf8')) as ReturnType<typeof buildFlowAtlas>
+  return { tree, graph: fixtureGraph, atlas }
+}
+
+const customNext = buildNextFixture('next-custom-config', {
+  'next.config.ts': "const pageExtensions = ['page.ts']\nexport default { pageExtensions, basePath: '/console' }\n",
+  'app/reports/page.page.ts': 'export default function Reports() { return null }\n',
+  'app/reports/page.ts': 'export default function PlainReports() { return null }\n',
+  'app/api/health/route.page.ts': 'export function GET() { return null }\n',
+  'app/api/health/route.ts': 'export function POST() { return null }\n',
+  'app/type-only/page.page.ts': 'interface TypeOnlyPage {}\nexport { type TypeOnlyPage as default }\n',
+  'pages/about.page.ts': 'export default function About() { return null }\n',
+  'pages/about.ts': 'export default function PlainAbout() { return null }\n',
+  'pages/404.page.ts': 'export default function NotFound() { return null }\n',
+  'pages/500.page.ts': 'export default function ServerError() { return null }\n',
+  'instrumentation.page.ts': 'export function register() {}\n',
+  'instrumentation.ts': 'export function register() {}\n',
+})
+
+check('Next.js static pageExtensions and basePath govern every supported convention entry', () => {
+  eq(validateFlowAtlas(customNext.atlas, customNext.graph), [], 'custom-config atlas validates')
+  eq(customNext.atlas.triggers.filter((trigger) => trigger.kind === 'ui_route').map((trigger) => trigger.name).sort(), ['/console/about', '/console/reports'], 'only suffixed App/Pages UI routes receive the base path')
+  eq(customNext.atlas.triggers.filter((trigger) => trigger.kind === 'http_route').map((trigger) => trigger.name), ['GET /console/api/health'], 'only the suffixed App route handler is emitted')
+  eq(customNext.atlas.triggers.filter((trigger) => trigger.kind === 'app_boot').map((trigger) => trigger.entryNodeId), ['instrumentation.page.ts#register'], 'only the suffixed instrumentation hook is emitted')
+  const targets = new Set(customNext.atlas.triggers.map((trigger) => trigger.target))
+  for (const plain of ['app/reports/page.ts', 'app/api/health/route.ts#POST', 'pages/about.ts', 'instrumentation.ts#register']) ok(!targets.has(plain), 'plain convention counterpart is absent: ' + plain)
+})
+check('Next.js reserved Pages errors and type-only defaults do not become UI routes', () => {
+  const uiTargets = customNext.atlas.triggers.filter((trigger) => trigger.kind === 'ui_route').map((trigger) => trigger.target)
+  ok(!uiTargets.some((target) => target.includes('404.page.ts') || target.includes('500.page.ts')), '404/500 fallbacks are not fabricated as ordinary routes')
+  ok(!uiTargets.includes('app/type-only/page.page.ts'), 'type-only default is not a runtime page')
+  ok(customNext.atlas.gaps.some((gap) => gap.source.file === 'app/type-only/page.page.ts' && gap.explanation.includes('no runtime default export')), 'type-only default leaves an explicit gap')
+  eq(customNext.atlas.coverage.triggerKinds.ui_route.omitted, 1, 'the rejected type-only page is counted as omitted')
+})
+
+const dynamicNext = buildNextFixture('next-dynamic-config', {
+  'next.config.ts': 'const runtime = {} as Record<string, unknown>\nexport default { ...runtime }\n',
+  'app/page.ts': 'export default function Home() { return null }\n',
+  'app/api/ping/route.ts': 'export function GET() { return null }\n',
+  'instrumentation.ts': 'export function register() {}\n',
+})
+
+check('Next.js dynamic config withholds convention facts and reports each omitted category', () => {
+  eq(validateFlowAtlas(dynamicNext.atlas, dynamicNext.graph), [], 'dynamic-config atlas validates')
+  eq(dynamicNext.atlas.triggers, [], 'unknown convention settings emit no UI, HTTP, or boot trigger')
+  eq(dynamicNext.atlas.facts, [], 'unknown convention settings emit no semantic fact')
+  ok(dynamicNext.atlas.gaps.some((gap) => gap.source.file === 'next.config.ts' && gap.explanation.includes('dynamic')), 'dynamic config leaves an explicit evidence gap')
+  for (const kind of ['app_boot', 'http_route', 'ui_route'] as const) {
+    eq(dynamicNext.atlas.coverage.triggerKinds[kind].status, 'partial', kind + ' coverage remains partial')
+    eq(dynamicNext.atlas.coverage.triggerKinds[kind].count, 0, kind + ' emits no entry')
+    eq(dynamicNext.atlas.coverage.triggerKinds[kind].omitted, 1, kind + ' records the withheld convention')
+  }
+})
+
+check('Flow Atlas output is deterministic and its graph fingerprint normalizes manifest stamp hints', () => {
+  eq(stableStringify(buildFlowAtlas(FLOW_TREE, flowGraph)), stableStringify(buildFlowAtlas(FLOW_TREE, flowGraph)), 'same inputs produce identical overlay bytes')
+  const portable = JSON.parse(JSON.stringify(flowGraph)) as Graph
+  const manifest = portable.meta.manifest as Record<string, string | { sha: string }>
+  portable.meta.manifest = Object.fromEntries(Object.entries(manifest).map(([file, stamp]) => [file, typeof stamp === 'string' ? stamp : stamp.sha]))
+  eq(graphArtifactFingerprint(portable), graphArtifactFingerprint(flowGraph), 'portable and stat-optimized forms represent the same content')
+})
+check('Flow Atlas rules have a deterministic fold independent from structural continuity', () => {
+  const toolA = path.join(WORK, 'flow-rules-a')
+  const toolB = path.join(WORK, 'flow-rules-b')
+  const populate = (tool: string, order: string[]): void => {
+    fs.mkdirSync(path.join(tool, 'src', 'flow', 'nested'), { recursive: true })
+    fs.writeFileSync(path.join(tool, 'src', 'flow.ts'), 'export const main = 1\n')
+    for (const file of order) fs.writeFileSync(path.join(tool, 'src', 'flow', 'nested', file), 'export const ' + file[0] + ' = 1\n')
+  }
+  populate(toolA, ['z.ts', 'a.ts'])
+  populate(toolB, ['a.ts', 'z.ts'])
+  eq(computeFlowContinuityKey(toolA), computeFlowContinuityKey(toolB), 'directory creation order cannot change the sorted rule fold')
+
+  const structuralBefore = computeContinuityKey(FLOW_TREE, toolA)
+  const flowBefore = computeFlowContinuityKey(toolA)
+  fs.writeFileSync(path.join(toolA, 'src', 'flow.ts'), 'export const main = 2\n')
+  eq(computeContinuityKey(FLOW_TREE, toolA), structuralBefore, 'Flow Atlas rules stay outside webway.json continuity')
+  const afterMain = computeFlowContinuityKey(toolA)
+  ok(afterMain !== flowBefore, 'changing src/flow.ts changes the flow key')
+  fs.writeFileSync(path.join(toolA, 'src', 'flow', 'nested', 'a.ts'), 'export const a = 2\n')
+  ok(computeFlowContinuityKey(toolA) !== afterMain, 'changing a nested rule module changes the flow key')
+})
+
+check('Flow Atlas validator rejects a graph-fingerprint mismatch', () => {
+  const tampered = JSON.parse(JSON.stringify(flowAtlas))
+  tampered.artifactFingerprint = 'not-the-graph'
+  ok(validateFlowAtlas(tampered, flowGraph).some((e) => e.includes('artifactFingerprint')), 'fingerprint mismatch must be named')
+})
+check('Flow Atlas validator rejects unavailable coverage that contradicts emitted entries', () => {
+  const contradiction = JSON.parse(JSON.stringify(nextAtlas))
+  contradiction.coverage.triggerKinds.ui_route = { status: 'unavailable', reason: 'claimed unavailable despite an emitted route' }
+  ok(validateFlowAtlas(contradiction, nextGraph).some((e) => e.includes('unavailable coverage contradicts emitted facts')), 'unavailable cannot mean zero when entries exist')
+})
+check('Flow Atlas validator reports nested malformed data without throwing', () => {
+  const nullTrigger = JSON.parse(JSON.stringify(flowAtlas))
+  nullTrigger.triggers = [null]
+  ok(validateFlowAtlas(nullTrigger, flowGraph).some((e) => e.includes('non-object')), 'null trigger is a validation error')
+
+  const badGapIds = JSON.parse(JSON.stringify(flowAtlas))
+  badGapIds.triggers[0].gapIds = 7
+  ok(validateFlowAtlas(badGapIds, flowGraph).some((e) => e.includes('gapIds')), 'non-array gapIds is a validation error')
+
+  const missingCoverage = JSON.parse(JSON.stringify(flowAtlas))
+  delete missingCoverage.coverage.triggerKinds.http_route
+  ok(validateFlowAtlas(missingCoverage, flowGraph).some((e) => e.includes('http_route')), 'every trigger coverage kind is required')
+
+  const windowsEscape = JSON.parse(JSON.stringify(flowAtlas))
+  windowsEscape.inputs[0].file = '..\\outside.json'
+  ok(validateFlowAtlas(windowsEscape, flowGraph).some((e) => e.includes('unsafe')), 'Windows traversal syntax is rejected on every platform')
+})
+check('Flow Atlas validator prevents ownership and evidence downgrades', () => {
+  const wrongOwner = JSON.parse(JSON.stringify(flowAtlas))
+  wrongOwner.triggers.push({ id: 'trigger:cli:zzz', kind: 'cli_command', name: 'zzz', target: 'src/entrypoint.ts', entryNodeId: 'src/entrypoint.ts', factIds: [wrongOwner.facts[0].id], gapIds: [] })
+  wrongOwner.coverage.triggerKinds.cli_command.count = 2
+  ok(validateFlowAtlas(wrongOwner, flowGraph).some((e) => e.includes('owned by')), 'a trigger cannot borrow another trigger\'s fact')
+
+  const downgraded = JSON.parse(JSON.stringify(flowAtlas))
+  const effectFact = JSON.parse(JSON.stringify(downgraded.facts[0]))
+  effectFact.id = 'fact:zz-effect'
+  effectFact.subjectId = 'effect:test'
+  effectFact.kind = 'response_effect'
+  effectFact.relation = 'produces_response'
+  downgraded.facts.push(effectFact)
+  downgraded.effects = [{ id: 'effect:test', kind: 'response', name: 'response', factIds: [effectFact.id] }]
+  downgraded.flows = [{ id: 'flow:test', name: 'test flow', triggerId: downgraded.triggers[0].id, terminalEffectIds: ['effect:test'], factIds: [], steps: [{ nodeId: 'src/entrypoint.ts', role: 'handler', viaFactId: downgraded.facts[0].id, evidence: 'inferred' }], gapIds: [], freshness: 'fresh', coverage: { knownSteps: 0, inferredSteps: 1, gaps: 0 } }]
+  downgraded.coverage.effects = { status: 'scanned', count: 1 }
+  downgraded.coverage.flows = { status: 'scanned', count: 1 }
+  ok(validateFlowAtlas(downgraded, flowGraph).some((e) => e.includes('evidence disagrees')), 'a step cannot downgrade or upgrade its supporting fact')
+
+  const complete = JSON.parse(JSON.stringify(downgraded))
+  complete.effects[0].nodeId = 'src/entrypoint.ts'
+  complete.flows[0].steps[0].evidence = 'exact'
+  complete.flows[0].coverage = { knownSteps: 1, inferredSteps: 0, gaps: 0 }
+  eq(validateFlowAtlas(complete, flowGraph), [], 'a coherent complete flow validates')
+
+  const effectBinding = JSON.parse(JSON.stringify(complete))
+  effectBinding.effects[0].nodeId = 'src/core.ts'
+  ok(validateFlowAtlas(effectBinding, flowGraph).some((e) => e.includes('nodeId is not bound')), 'an effect node must match its owned evidence fact')
+
+  const wrongStart = JSON.parse(JSON.stringify(complete))
+  wrongStart.effects[0].nodeId = 'src/core.ts'
+  wrongStart.facts.find((fact: { id: string }) => fact.id === wrongStart.effects[0].factIds[0]).objectNodeId = 'src/core.ts'
+  const wrongStartFact = JSON.parse(JSON.stringify(wrongStart.facts[0]))
+  wrongStartFact.id = 'fact:zz-flow-start'
+  wrongStartFact.subjectId = wrongStart.flows[0].id
+  wrongStartFact.objectNodeId = 'src/core.ts'
+  wrongStart.facts.push(wrongStartFact)
+  wrongStart.flows[0].factIds = [wrongStartFact.id]
+  wrongStart.flows[0].steps = [{ nodeId: 'src/core.ts', role: 'handler', viaFactId: wrongStartFact.id, evidence: 'exact' }]
+  ok(validateFlowAtlas(wrongStart, flowGraph).some((e) => e.includes('does not start at trigger entryNodeId')), 'a complete flow starts at its trigger binding')
+
+  const missingTerminal = JSON.parse(JSON.stringify(complete))
+  missingTerminal.effects[0].nodeId = 'src/core.ts'
+  missingTerminal.facts.find((fact: { id: string }) => fact.id === missingTerminal.effects[0].factIds[0]).objectNodeId = 'src/core.ts'
+  ok(validateFlowAtlas(missingTerminal, flowGraph).some((e) => e.includes('does not represent terminal effect node')), 'every terminal effect node must appear in the flow steps')
+
+  const wrongTerminal = JSON.parse(JSON.stringify(complete))
+  const tailFact = JSON.parse(JSON.stringify(wrongTerminal.facts[0]))
+  tailFact.id = 'fact:zz-flow-tail'
+  tailFact.subjectId = wrongTerminal.flows[0].id
+  tailFact.objectNodeId = 'src/core.ts'
+  wrongTerminal.facts.push(tailFact)
+  wrongTerminal.flows[0].factIds = [tailFact.id]
+  wrongTerminal.flows[0].steps.push({ nodeId: 'src/core.ts', role: 'after effect', viaFactId: tailFact.id, evidence: 'exact' })
+  wrongTerminal.flows[0].coverage.knownSteps = 2
+  ok(validateFlowAtlas(wrongTerminal, flowGraph).some((e) => e.includes('last step does not terminate')), 'a complete flow ends at a terminal effect binding')
+
+  const emptyTrigger = JSON.parse(JSON.stringify(complete))
+  emptyTrigger.triggers[0].factIds = []
+  ok(validateFlowAtlas(emptyTrigger, flowGraph).some((e) => e.includes('at least one supporting fact')), 'known triggers require evidence')
+  const emptyEffect = JSON.parse(JSON.stringify(complete))
+  emptyEffect.effects[0].factIds = []
+  ok(validateFlowAtlas(emptyEffect, flowGraph).some((e) => e.includes('at least one supporting fact')), 'terminal effects require evidence')
+  const repeated = JSON.parse(JSON.stringify(complete))
+  repeated.triggers[0].factIds.push(repeated.triggers[0].factIds[0])
+  ok(validateFlowAtlas(repeated, flowGraph).some((e) => e.includes('repeats a supporting fact')), 'duplicate support cannot inflate confidence')
+  const ghostExtractor = JSON.parse(JSON.stringify(complete))
+  ghostExtractor.facts[0].evidence.extractor = 'ghost@9'
+  ok(validateFlowAtlas(ghostExtractor, flowGraph).some((e) => e.includes('undeclared extractor')), 'fact provenance must bind to a declared adapter')
+  const wrongEntryBinding = JSON.parse(JSON.stringify(flowAtlas))
+  wrongEntryBinding.facts[0].objectNodeId = 'src/core.ts'
+  ok(validateFlowAtlas(wrongEntryBinding, flowGraph).some((e) => e.includes('entryNodeId is not bound by an owned non-unknown supporting fact')), 'entryNodeId must match its owned evidence fact')
+  const unknownBinding = JSON.parse(JSON.stringify(flowAtlas))
+  unknownBinding.facts[0].evidence.class = 'unknown'
+  const nonBindingFact = JSON.parse(JSON.stringify(unknownBinding.facts[0]))
+  nonBindingFact.id = 'fact:zz-nonbinding'
+  nonBindingFact.objectArtifact = 'src/core.ts'
+  nonBindingFact.objectNodeId = 'src/core.ts'
+  nonBindingFact.evidence.class = 'exact'
+  unknownBinding.facts.push(nonBindingFact)
+  unknownBinding.triggers[0].factIds.push(nonBindingFact.id)
+  ok(validateFlowAtlas(unknownBinding, flowGraph).some((e) => e.includes('entryNodeId is not bound by an owned non-unknown supporting fact')), 'an unrelated exact fact cannot legitimize an unknown entry binding')
+  const nullEvidence = JSON.parse(JSON.stringify(complete))
+  nullEvidence.facts[0].evidence = null
+  ok(validateFlowAtlas(nullEvidence, flowGraph).some((e) => e.includes('invalid evidence')), 'malformed evidence is reported without throwing through support checks')
+  const wrongNode = JSON.parse(JSON.stringify(complete))
+  wrongNode.flows[0].steps[0].nodeId = 'src/core.ts'
+  ok(validateFlowAtlas(wrongNode, flowGraph).some((e) => e.includes('step node does not match')), 'step nodes bind to fact targets')
+  const outsideScope = JSON.parse(JSON.stringify(complete))
+  const otherFact = JSON.parse(JSON.stringify(outsideScope.facts[0]))
+  otherFact.id = 'fact:zzz-other'
+  otherFact.subjectId = 'trigger:cli:zzz'
+  outsideScope.facts.push(otherFact)
+  outsideScope.triggers.push({ id: 'trigger:cli:zzz', kind: 'cli_command', name: 'zzz', target: 'src/entrypoint.ts', entryNodeId: 'src/entrypoint.ts', factIds: [otherFact.id], gapIds: [] })
+  outsideScope.coverage.triggerKinds.cli_command.count = 2
+  outsideScope.flows[0].steps[0].viaFactId = otherFact.id
+  ok(validateFlowAtlas(outsideScope, flowGraph).some((e) => e.includes('outside its trigger/effect/flow scope')), 'a flow cannot borrow another trigger\'s evidence')
+  const emptySteps = JSON.parse(JSON.stringify(complete))
+  emptySteps.flows[0].steps = []
+  emptySteps.flows[0].coverage = { knownSteps: 0, inferredSteps: 0, gaps: 0 }
+  ok(validateFlowAtlas(emptySteps, flowGraph).some((e) => e.includes('at least one evidence-backed step')), 'a trigger plus effect without a path is not a complete flow')
+  const repeatedStep = JSON.parse(JSON.stringify(complete))
+  repeatedStep.flows[0].steps.push(JSON.parse(JSON.stringify(repeatedStep.flows[0].steps[0])))
+  repeatedStep.flows[0].coverage.knownSteps = 2
+  ok(validateFlowAtlas(repeatedStep, flowGraph).some((e) => e.includes('repeats a step evidence fact')), 'one receipt cannot inflate a flow\'s known-step count')
+
+  complete.flows[0].freshness = 'fabricated'
+  complete.flows[0].coverage = { knownSteps: -1, inferredSteps: 9, gaps: -2 }
+  const fabricated = validateFlowAtlas(complete, flowGraph)
+  ok(fabricated.some((e) => e.includes('invalid freshness')), 'flow freshness vocabulary is closed')
+  ok(fabricated.some((e) => e.includes('malformed coverage counts')), 'negative coverage counts are rejected')
+
+  const unknownStep = JSON.parse(JSON.stringify(downgraded))
+  unknownStep.facts[0].evidence.class = 'unknown'
+  unknownStep.flows[0].steps[0].evidence = 'unknown'
+  unknownStep.flows[0].coverage = { knownSteps: 0, inferredSteps: 0, gaps: 0 }
+  ok(validateFlowAtlas(unknownStep, flowGraph).some((e) => e.includes('unknown evidence')), 'unknown evidence is a gap, not a complete step')
+})
+check('Flow Atlas build refuses to scan an evidence root different from graph.meta.root', () => {
+  let message = ''
+  try { buildFlowAtlas(FLOW_TREE, graph as Graph) } catch (error) { message = error instanceof Error ? error.message : String(error) }
+  ok(message.includes('evidence root must match'), 'root mismatch is refused')
+})
+
+const FLOW_OUT = path.join(FLOW_TREE, '.webway')
+fs.mkdirSync(FLOW_OUT, { recursive: true })
+fs.writeFileSync(path.join(FLOW_OUT, 'webway.json'), JSON.stringify(flowGraph))
+writeFlowAtlas(FLOW_TREE, flowGraph, FLOW_OUT)
+
+check('Flow Atlas loader enforces rule continuity without disabling structural answers', () => {
+  const flowPath = path.join(FLOW_OUT, 'flow.json')
+  const current = JSON.parse(fs.readFileSync(flowPath, 'utf8'))
+  eq(loadFlowAtlas(FLOW_TREE, flowGraph).status, 'available', 'fresh rules are available')
+
+  const mismatched = JSON.parse(JSON.stringify(current))
+  mismatched.flowContinuityKey = (current.flowContinuityKey[0] === '0' ? '1' : '0') + current.flowContinuityKey.slice(1)
+  fs.writeFileSync(flowPath, JSON.stringify(mismatched))
+  const stale = loadFlowAtlas(FLOW_TREE, flowGraph)
+  eq(stale.status, 'stale', 'a valid rule-key mismatch is stale')
+  ok(stale.status === 'stale' && stale.reason.includes('extraction rules changed'), 'rule drift reason names the cause')
+  const staleQuery = JSON.parse(runQuery(['entries', '--json'], new GraphSession(FLOW_TREE)).stdout)
+  eq(staleQuery.answer.status, 'stale', 'entries surfaces overlay staleness')
+  eq(staleQuery.answer.entries, [], 'stale semantic facts are never returned')
+
+  const legacy = JSON.parse(JSON.stringify(current))
+  delete legacy.flowContinuityKey
+  fs.writeFileSync(flowPath, JSON.stringify(legacy))
+  ok(validateFlowAtlas(legacy, flowGraph).some((error) => error.includes('flowContinuityKey is missing')), 'validator names a missing legacy key')
+  const legacyLoad = loadFlowAtlas(FLOW_TREE, flowGraph)
+  eq(legacyLoad.status, 'stale', 'an otherwise-valid legacy overlay is stale')
+  ok(legacyLoad.status === 'stale' && legacyLoad.reason.includes('predates'), 'legacy reason requests migration')
+
+  const malformed = JSON.parse(JSON.stringify(current))
+  malformed.flowContinuityKey = 'not-a-sha256'
+  fs.writeFileSync(flowPath, JSON.stringify(malformed))
+  ok(validateFlowAtlas(malformed, flowGraph).some((error) => error.includes('flowContinuityKey is malformed')), 'validator names malformed continuity')
+  eq(loadFlowAtlas(FLOW_TREE, flowGraph).status, 'invalid', 'a malformed rule key is invalid')
+  writeFlowAtlas(FLOW_TREE, flowGraph, FLOW_OUT)
+})
+
+check('Flow Atlas loader accepts a current overlay and rejects declaration drift as stale', () => {
+  eq(loadFlowAtlas(FLOW_TREE, flowGraph).status, 'available', 'current overlay')
+  const changed = { ...flowPackage, bin: { fixture: 'src/core.ts' } }
+  fs.writeFileSync(flowPackagePath, JSON.stringify(changed))
+  const stale = loadFlowAtlas(FLOW_TREE, flowGraph)
+  eq(stale.status, 'stale', 'package bin drift must not ride a still-valid graph')
+  ok(stale.status === 'stale' && stale.reason.includes('package.json changed'), 'stale reason')
+  fs.writeFileSync(flowPackagePath, JSON.stringify(flowPackage))
+  writeFlowAtlas(FLOW_TREE, flowGraph, FLOW_OUT)
+})
+
+check('zero-entry freshness tracks an absent package input, so a newly added declaration makes it stale', () => {
+  const tree = path.join(WORK, 'flow-no-package')
+  const out = path.join(tree, '.webway')
+  fs.mkdirSync(out, { recursive: true })
+  const absentGraph = JSON.parse(JSON.stringify(graph)) as Graph
+  absentGraph.meta.root = tree
+  const absent = writeFlowAtlas(tree, absentGraph, out)
+  eq(absent.inputs, [
+    { file: 'package.json', state: 'absent', purpose: 'node-package CLI entry discovery' },
+    { file: 'webway.flows.json', state: 'absent', purpose: 'reviewed application trigger, effect and flow declarations' },
+  ], 'absence is a versioned input fact for every declaration source')
+  eq(absent.extractors, [], 'global rule continuity exists even when no adapter runs')
+  eq(absent.flowContinuityKey, computeFlowContinuityKey(TOOL_DIR), 'zero-result scans still bind to producer rules')
+  eq(loadFlowAtlas(tree, absentGraph).status, 'available', 'absence still holds')
+  fs.writeFileSync(path.join(tree, 'package.json'), JSON.stringify({ name: 'late', bin: 'cli.js' }))
+  eq(loadFlowAtlas(tree, absentGraph).status, 'stale', 'new package declaration invalidates scanned-zero')
+})
+
+check('unresolved package bin target is a gap, never an invented structural node', () => {
+  fs.writeFileSync(flowPackagePath, JSON.stringify({ ...flowPackage, bin: { missing: 'dist/missing.js' } }))
+  const unresolved = buildFlowAtlas(FLOW_TREE, flowGraph)
+  eq(unresolved.triggers[0]?.entryNodeId, undefined, 'no fabricated node')
+  eq(unresolved.gaps[0]?.kind, 'unresolved_structural_target', 'explicit target gap')
+  fs.writeFileSync(flowPackagePath, JSON.stringify(flowPackage))
+})
+
+check('entries/flows queries expose evidence and unavailable coverage through the shared envelope', () => {
+  writeFlowAtlas(FLOW_TREE, flowGraph, FLOW_OUT)
+  const entries = runQuery(['entries', '--json'], new GraphSession(FLOW_TREE))
+  eq(entries.exit, 0, 'entries exit')
+  const entryEnvelope = JSON.parse(entries.stdout)
+  eq(entryEnvelope.answer.status, 'available', 'entries status')
+  eq(entryEnvelope.answer.entries[0].name, 'fixture', 'entry command')
+  eq(entryEnvelope.answer.facts[0].evidence.class, 'exact', 'machine answer carries evidence, not only an opaque fact id')
+  eq(entryEnvelope.answer.coverage.http_route.status, 'unavailable', 'unscanned kind remains unavailable')
+
+  const declared = JSON.parse(JSON.stringify(flowAtlas))
+  declared.facts[0].evidence.class = 'declared'
+  fs.writeFileSync(path.join(FLOW_OUT, 'flow.json'), JSON.stringify(declared))
+  const declaredText = runQuery(['entries'], new GraphSession(FLOW_TREE))
+  ok(declaredText.stdout.includes('[declared evidence]'), 'text derives the evidence badge from the fact instead of hardcoding exact')
+  writeFlowAtlas(FLOW_TREE, flowGraph, FLOW_OUT)
+
+  const flows = runQuery(['flows', '--json'], new GraphSession(FLOW_TREE))
+  eq(flows.exit, 0, 'flows exit')
+  const flowEnvelope = JSON.parse(flows.stdout)
+  eq(flowEnvelope.answer.status, 'unavailable', 'complete flow knowledge unavailable')
+  eq(flowEnvelope.answer.knownTriggers, 1, 'known entry retained')
+  eq(flowEnvelope.answer.knownEffects, 0, 'effects unavailable')
+})
+
+check('flows verb serves a populated atlas: complete story, authored order, declared evidence', () => {
+  const facesTree = path.join(WORK, 'verb-faces')
+  const facesOut = path.join(facesTree, '.webway')
+  fs.cpSync(FIXTURE_SRC, facesTree, { recursive: true })
+  fs.mkdirSync(facesOut, { recursive: true })
+  const facesGraph = JSON.parse(JSON.stringify(graph)) as Graph
+  facesGraph.meta.root = facesTree
+  fs.copyFileSync(declaredPath, path.join(facesTree, 'webway.flows.json'))
+  fs.writeFileSync(path.join(facesOut, 'webway.json'), JSON.stringify(facesGraph))
+  writeFlowAtlas(facesTree, facesGraph, facesOut)
+
+  const flows = runQuery(['flows', '--json'], new GraphSession(facesTree))
+  eq(flows.exit, 0, 'populated flows exit')
+  const answer = JSON.parse(flows.stdout).answer
+  eq(answer.status, 'partial', 'populated flow knowledge stays honestly partial')
+  eq(answer.flows.length, 1, 'the complete authored story is served')
+  eq(answer.flows[0].name, 'Scheduled result write', 'story name')
+  eq(answer.flows[0].steps.map((step: { nodeId: string }) => step.nodeId), ['src/entrypoint.ts', 'src/core.ts#coreFn'], 'authored step order is served verbatim')
+  ok(answer.flows[0].steps.every((step: { evidence: string }) => step.evidence === 'declared'), 'steps stay declared')
+  eq(answer.knownTriggers, FLOW_TRIGGER_KINDS.length, 'trigger catalog rides the flows answer')
+  ok(answer.coverage !== null, 'populated answer carries the full coverage matrix')
+})
+
+check('absent flow.json degrades every semantic face to unavailable while structural answers survive', () => {
+  const bareTree = path.join(WORK, 'verb-faces-bare')
+  const bareOut = path.join(bareTree, '.webway')
+  fs.cpSync(FIXTURE_SRC, bareTree, { recursive: true })
+  fs.mkdirSync(bareOut, { recursive: true })
+  const bareGraph = JSON.parse(JSON.stringify(graph)) as Graph
+  bareGraph.meta.root = bareTree
+  fs.writeFileSync(path.join(bareOut, 'webway.json'), JSON.stringify(bareGraph))
+
+  const entries = runQuery(['entries', '--json'], new GraphSession(bareTree))
+  eq(entries.exit, 0, 'entries answers without an overlay')
+  const entriesAnswer = JSON.parse(entries.stdout).answer
+  eq(entriesAnswer.status, 'unavailable', 'entries report unavailable, not empty-scanned')
+  ok(String(entriesAnswer.reason).includes('flow.json is absent'), 'entries reason names the missing overlay')
+  eq(entriesAnswer.coverage, null, 'no coverage matrix is fabricated')
+
+  const flows = runQuery(['flows', '--json'], new GraphSession(bareTree))
+  eq(flows.exit, 0, 'flows answers without an overlay')
+  eq(JSON.parse(flows.stdout).answer.status, 'unavailable', 'flows report unavailable')
+
+  const packet = runQuery(['context', '--id', 'src/core.ts', '--budget-bytes', '100000', '--json'], new GraphSession(bareTree))
+  eq(packet.exit, 0, 'context answers without an overlay')
+  const packetAnswer = JSON.parse(packet.stdout).answer
+  eq(packetAnswer.status, 'ok', 'structural packet succeeds')
+  eq(packetAnswer.flow.status, 'unavailable', 'packet flow section is honestly unavailable')
+  eq(packetAnswer.flow.entries, [], 'no semantic entry is fabricated')
+  ok(packetAnswer.scope.seeds.length === 1 && packetAnswer.context.dependents.length > 0, 'structural evidence still flows')
+})
+
+process.stdout.write('\nagent context packet (bounded, deterministic, evidence-preserving):\n')
+const compileFixturePacket = (ids: string[], budgetBytes = 1_000_000, maxDepth = 3) => compileContextPacket(
+  ix,
+  packetFreshness,
+  { status: 'unavailable', reason: 'fixture deliberately supplies no semantic overlay to this unit test' },
+  { mode: 'nodes', ids, maxDepth, budgetBytes },
+)
+
+check('context packet is canonical, deterministic, and ordering-permutation invariant', () => {
+  const a = compileFixturePacket(['src/core.ts', 'src/core.ts'])
+  const b = compileFixturePacket(['src/core.ts'])
+  eq(a.json, b.json, 'duplicate request ids canonicalize away')
+
+  const permuted = JSON.parse(JSON.stringify(graph)) as Graph
+  permuted.nodes.reverse()
+  permuted.edges.reverse()
+  permuted.adjacency = Object.fromEntries(Object.entries(permuted.adjacency).reverse().map(([id, adj]) => [id, {
+    dependsOn: [...adj.dependsOn].reverse(),
+    dependedOnBy: [...adj.dependedOnBy].reverse(),
+  }]))
+  const c = compileContextPacket(core.indexGraph(permuted), packetFreshness, { status: 'unavailable', reason: 'fixture deliberately supplies no semantic overlay to this unit test' }, { mode: 'nodes', ids: ['src/core.ts'], maxDepth: 3, budgetBytes: 1_000_000 })
+  eq(c.json, a.json, 'producer node/edge/adjacency order cannot change packet bytes')
+})
+
+check('context packet folds inferred and type-only paths and keeps direct test provenance', () => {
+  const inferred = JSON.parse(compileFixturePacket(['src/core.ts#coreFn']).json).answer
+  const possible = inferred.context.dependents.find((row: { id: string }) => row.id === 'src/consumer.ts#useCore')
+  eq(possible.confidence, 'inferred', 'one inferred hop makes the chain inferred')
+  const test = inferred.tests.items.find((row: { id: string }) => row.id === 'test/core.test.ts')
+  eq(test.confidence, 'inferred', 'symbol-test inference remains visible')
+  eq(test.via, 'src/core.ts#coreFn', 'direct test names the node it reaches')
+
+  const typed = JSON.parse(compileFixturePacket(['src/types.ts#Widget']).json).answer
+  const compileOnly = typed.context.dependents.find((row: { id: string }) => row.id === 'src/consumer-t.ts')
+  eq(compileOnly.confidence, 'exact', 'resolved type import remains exact')
+  eq(compileOnly.typeOnly, true, 'one type-only hop marks the chain type-only')
+})
+
+const packetNode = (id: string, isTest = false) => ({ id, kind: isTest ? 'test' : 'file', name: path.basename(id), file: id, dir: path.dirname(id), module: '', line: 1, exported: false, isTest, tested: false, testedHow: 'none' })
+
+check('context traversal chooses the strongest path only after comparing the complete depth layer', () => {
+  const layeredGraph = {
+    meta: { schemaVersion: 7 },
+    nodes: [packetNode('s.ts'), packetNode('a.ts'), packetNode('b.ts'), packetNode('z.ts'), packetNode('z.test.ts', true)],
+    edges: [
+      { from: 'a.ts', to: 's.ts', kind: 'calls', confidence: 'inferred' },
+      { from: 'b.ts', to: 's.ts', kind: 'imports', confidence: 'exact' },
+      { from: 'z.ts', to: 'a.ts', kind: 'imports', confidence: 'exact' },
+      { from: 'z.ts', to: 'b.ts', kind: 'imports', confidence: 'exact' },
+      { from: 'z.test.ts', to: 'a.ts', kind: 'tests', confidence: 'exact' },
+      { from: 'z.test.ts', to: 'b.ts', kind: 'tests', confidence: 'exact' },
+    ],
+  } as unknown as Graph
+  const answer = JSON.parse(compileContextPacket(core.indexGraph(layeredGraph), packetFreshness, { status: 'unavailable', reason: 'no overlay' }, { mode: 'nodes', ids: ['s.ts'], maxDepth: 2, budgetBytes: 100_000 }).json).answer
+  const code = answer.context.dependents.find((row: { id: string }) => row.id === 'z.ts')
+  eq(code.confidence, 'exact', 'equal-depth exact route beats an earlier inferred route')
+  eq(code.via, 'b.ts', 'code receipt names the stronger parent')
+  const test = answer.tests.items.find((row: { id: string }) => row.id === 'z.test.ts')
+  eq(test.confidence, 'exact', 'test selection uses the same whole-layer evidence comparison')
+  eq(test.via, 'b.ts', 'test receipt names the stronger parent')
+})
+
+check('context reverse traversal continues through test helpers and counts the unexpanded test boundary', () => {
+  const nestedTestGraph = {
+    meta: { schemaVersion: 7 },
+    nodes: [
+      packetNode('src/source.ts'),
+      packetNode('test/helper.ts', true),
+      packetNode('test/real.test.ts', true),
+      packetNode('test/boundary.test.ts', true),
+    ],
+    edges: [
+      { from: 'test/helper.ts', to: 'src/source.ts', kind: 'tests', confidence: 'exact' },
+      { from: 'test/real.test.ts', to: 'test/helper.ts', kind: 'tests', confidence: 'exact' },
+      { from: 'test/boundary.test.ts', to: 'test/real.test.ts', kind: 'tests', confidence: 'exact' },
+    ],
+  } as unknown as Graph
+  const nestedIx = core.indexGraph(nestedTestGraph)
+  Object.defineProperty(nestedIx.adj, 'test/boundary.test.ts', { configurable: true, get: () => { throw new Error('expanded the maxDepth + 1 test boundary') } })
+  const compile = (index: ReturnType<typeof core.indexGraph>, budgetBytes: number) => compileContextPacket(
+    index,
+    packetFreshness,
+    { status: 'unavailable', reason: 'no overlay' },
+    { mode: 'nodes', ids: ['src/source.ts'], maxDepth: 2, budgetBytes },
+  )
+  const full = compile(nestedIx, 100_000)
+  const answer = JSON.parse(full.json).answer
+  eq(answer.tests.items.map((row: { id: string }) => row.id), ['test/helper.ts', 'test/real.test.ts'], 'real test is discovered through the test helper')
+  const real = answer.tests.items[1]
+  eq(real.depth, 2, 'nested test depth counts both test hops')
+  eq(real.via, 'test/helper.ts', 'nested test receipt names its test-helper parent')
+  eq(real.path.map((hop: { from: string; to: string }) => hop.from + '>' + hop.to), ['test/real.test.ts>test/helper.ts', 'test/helper.ts>src/source.ts'], 'nested test path is deterministically ordered toward the seed')
+  const boundary = answer.omissions.find((row: { section: string; reason: string }) => row.section === 'tests' && row.reason === 'depth')
+  eq({ included: boundary.included, omitted: boundary.omitted, total: boundary.total, deeper: boundary.deeper }, { included: 2, omitted: 1, total: 3, deeper: 'unscanned' }, 'only the immediate unexpanded test boundary is counted')
+
+  const floor = compile(nestedIx, full.minimumRequiredBytes)
+  eq(floor.status, 'ok', 'mandatory nested tests fit at the reported floor')
+  ok(floor.usedBytes <= full.minimumRequiredBytes, 'floor packet respects its hard byte cap')
+  eq(JSON.parse(floor.json).answer.tests.items, answer.tests.items, 'neither helper nor real test is budget-trimmed')
+
+  const permuted = JSON.parse(JSON.stringify(nestedTestGraph)) as Graph
+  permuted.nodes.reverse(); permuted.edges.reverse()
+  eq(compile(core.indexGraph(permuted), 100_000).json, full.json, 'node/edge order cannot change nested-test paths or bytes')
+})
+
+check('context parallel-edge hop is one conservative actual variant, never a fabricated tuple', () => {
+  const parallelGraph = {
+    meta: { schemaVersion: 7 }, nodes: [packetNode('s.ts'), packetNode('d.ts')],
+    edges: [
+      { from: 'd.ts', to: 's.ts', kind: 'imports', confidence: 'exact', typeOnly: true },
+      { from: 'd.ts', to: 's.ts', kind: 'calls', confidence: 'inferred' },
+    ],
+  } as unknown as Graph
+  const compile = (g: Graph) => JSON.parse(compileContextPacket(core.indexGraph(g), packetFreshness, { status: 'unavailable', reason: 'no overlay' }, { mode: 'nodes', ids: ['s.ts'], maxDepth: 1, budgetBytes: 100_000 }).json).answer
+  const answer = compile(parallelGraph)
+  const row = answer.context.dependents[0]
+  eq({ kind: row.path[0].kind, confidence: row.path[0].confidence, typeOnly: row.path[0].typeOnly }, { kind: 'calls', confidence: 'inferred', typeOnly: undefined }, 'runtime-first conservative variant is an actual edge')
+  eq(row.confidence, 'inferred', 'the exact type-only edge is not spliced into an exact runtime claim')
+  eq(row.typeOnly, undefined, 'known runtime variant prevents compile-only labeling')
+  const reversed = JSON.parse(JSON.stringify(parallelGraph)) as Graph
+  reversed.edges.reverse()
+  eq(compile(reversed), answer, 'parallel-edge selection is order invariant')
+})
+
+check('context packet hard-bounds optional context; mandatory tests survive and budgets are monotonic', () => {
+  const full = compileFixturePacket(['src/core.ts'])
+  ok(full.status === 'ok' && full.usedBytes <= 1_000_000, 'large successful packet stays inside its byte cap')
+  const fullAnswer = JSON.parse(full.json).answer
+  const floor = compileFixturePacket(['src/core.ts'], full.minimumRequiredBytes)
+  eq(floor.status, 'ok', 'the reported minimum builds a valid mandatory packet')
+  const floorAnswer = JSON.parse(floor.json).answer
+  eq(floorAnswer.tests.items, fullAnswer.tests.items, 'test identities and receipts are never budget-trimmed')
+  const floorDependents = new Set(floorAnswer.context.dependents.map((row: { id: string }) => row.id))
+  const fullDependents = new Set(fullAnswer.context.dependents.map((row: { id: string }) => row.id))
+  ok([...floorDependents].every((id) => fullDependents.has(id)), 'larger budget extends, never evicts, dependent context')
+  for (const omission of fullAnswer.omissions as Array<{ included: number; omitted: number; total: number }>) eq(omission.omitted, omission.total - omission.included, 'omission arithmetic is explicit')
+
+  const tooSmall = compileFixturePacket(['src/core.ts'], 1)
+  eq(tooSmall.status, 'budget_too_small', 'an impossible cap returns a typed refusal')
+  const refused = JSON.parse(tooSmall.json).answer
+  ok(refused.budget.minimumRequiredBytes > 1, 'refusal names the honest minimum')
+  eq(refused.tests.count, fullAnswer.tests.items.length, 'compact refusal reports the withheld mandatory test count')
+  eq(refused.tests.items, undefined, 'compact refusal never leaks an unbounded mandatory test list')
+  ok(refused.withheld.some((row: { section: string; reason: string }) => row.section === 'tests.items' && row.reason === 'budget_too_small'), 'withheld reason is explicit')
+})
+
+check('budget_too_small output stays compact when mandatory test cardinality explodes', () => {
+  const testNodes = Array.from({ length: 100 }, (_, i) => packetNode('test/many-' + String(i).padStart(3, '0') + '.test.ts', true))
+  const manyGraph = {
+    meta: { schemaVersion: 7 }, nodes: [packetNode('s.ts'), ...testNodes],
+    edges: testNodes.map((node) => ({ from: node.id, to: 's.ts', kind: 'tests', confidence: 'exact' })),
+  } as unknown as Graph
+  const refused = compileContextPacket(core.indexGraph(manyGraph), packetFreshness, { status: 'unavailable', reason: 'no overlay' }, { mode: 'nodes', ids: ['s.ts'], maxDepth: 1, budgetBytes: 1 })
+  const answer = JSON.parse(refused.json).answer
+  eq(answer.tests.count, 100, 'all withheld tests are counted')
+  ok(!refused.json.includes('many-099'), 'no mandatory test id leaks into the refusal')
+  ok(refused.usedBytes < 1500, 'refusal size is bounded independently of test list bytes, got ' + refused.usedBytes)
+})
+
+check('a refused budget names a minimum that succeeds verbatim on retry, across digit widths', () => {
+  const refused = compileFixturePacket(['src/core.ts'], 1)
+  eq(refused.status, 'budget_too_small', 'tiny budget refuses')
+  const min = refused.minimumRequiredBytes
+  ok(String(min).length > 1, 'regression shape: the named minimum is wider than the refused budget')
+  const retry = compileFixturePacket(['src/core.ts'], min)
+  eq(retry.status, 'ok', 'retrying with exactly the named minimum succeeds — the floor is never a lie')
+  ok(retry.usedBytes <= min, 'the retry packet stays inside the named minimum, got ' + retry.usedBytes + ' vs ' + min)
+  const below = compileFixturePacket(['src/core.ts'], min - 1)
+  ok(below.status === 'budget_too_small' || below.usedBytes <= min - 1, 'one byte under the floor is refused or still honestly capped')
+})
+
+check('the byte cap counts UTF-8 bytes, not characters, with multi-byte ids at the boundary', () => {
+  const cafe = 'src/café-☕.ts'
+  const multiGraph = {
+    meta: { schemaVersion: 7 },
+    nodes: [packetNode(cafe), packetNode('src/über.ts'), packetNode('test/café.test.ts', true)],
+    edges: [
+      { from: 'src/über.ts', to: cafe, kind: 'imports', confidence: 'exact' },
+      { from: 'test/café.test.ts', to: cafe, kind: 'tests', confidence: 'exact' },
+    ],
+  } as unknown as Graph
+  const compile = (budgetBytes: number) => compileContextPacket(core.indexGraph(multiGraph), packetFreshness, { status: 'unavailable', reason: 'no overlay' }, { mode: 'nodes', ids: [cafe], maxDepth: 2, budgetBytes })
+  const full = compile(1_000_000)
+  ok(full.json.includes('café'), 'multi-byte id rides the packet')
+  ok(Buffer.byteLength(full.json, 'utf8') > full.json.length, 'packet genuinely contains multi-byte characters')
+  eq(full.usedBytes, Buffer.byteLength(full.json, 'utf8'), 'usedBytes is the UTF-8 byte length, not the character count')
+  const floor = compile(full.minimumRequiredBytes)
+  eq(floor.status, 'ok', 'the minimum holds with multi-byte mandatory content')
+  eq(floor.usedBytes, Buffer.byteLength(floor.json, 'utf8'), 'floor packet byte accounting stays byte-true')
+  ok(floor.usedBytes <= full.minimumRequiredBytes, 'floor packet respects the cap in bytes')
+})
+
+check('context packet scopes tests and entry reach by depth and discloses deeper evidence', () => {
+  const shallow = JSON.parse(compileFixturePacket(['src/core.ts'], 1_000_000, 1).json).answer
+  ok(shallow.context.dependents.every((row: { depth: number }) => row.depth <= 1), 'code context respects maxDepth')
+  ok(shallow.tests.items.every((row: { depth: number }) => row.depth <= 1), 'test selection respects maxDepth')
+  const depthRows = shallow.omissions.filter((row: { reason: string }) => row.reason === 'depth')
+  ok(depthRows.every((row: { included: number; omitted: number; total: number }) => row.omitted === row.total - row.included), 'deeper reachable facts are counted, not silently dropped')
+
+  const deepEntryAtlas = JSON.parse(JSON.stringify(flowAtlas))
+  deepEntryAtlas.triggers[0].entryNodeId = 'src/app.ts' // core -> consumer -> app: structurally matched at depth 2
+  const semantic = JSON.parse(compileContextPacket(ix, packetFreshness, { status: 'available', atlas: deepEntryAtlas }, { mode: 'nodes', ids: ['src/core.ts'], maxDepth: 1, budgetBytes: 100_000 }).json).answer
+  eq(semantic.flow.selection.matchedThroughBoundary, 1, 'next-depth structurally matched entry remains counted')
+  eq(semantic.flow.selection.inScopeEntries, 0, 'deep entry is not emitted outside maxDepth')
+  const flowDepth = semantic.omissions.find((row: { section: string; reason: string }) => row.section === 'flow.entries' && row.reason === 'depth')
+  eq(flowDepth.omitted, 1, 'deep entry has an explicit depth omission')
+  eq(flowDepth.deeper, 'unscanned', 'packet does not pretend it traversed beyond the counted boundary')
+})
+
+check('context traversal stops after the counted maxDepth + 1 boundary', () => {
+  const chainGraph = {
+    meta: { schemaVersion: 7 },
+    nodes: Array.from({ length: 6 }, (_, i) => packetNode('n' + i + '.ts')),
+    edges: Array.from({ length: 5 }, (_, i) => ({ from: 'n' + (i + 1) + '.ts', to: 'n' + i + '.ts', kind: 'imports', confidence: 'exact' })),
+  } as unknown as Graph
+  const chainIx = core.indexGraph(chainGraph)
+  Object.defineProperty(chainIx.adj, 'n3.ts', { configurable: true, get: () => { throw new Error('traversed beyond depth boundary') } })
+  const answer = JSON.parse(compileContextPacket(chainIx, packetFreshness, { status: 'unavailable', reason: 'no overlay' }, { mode: 'nodes', ids: ['n0.ts'], maxDepth: 2, budgetBytes: 100_000 }).json).answer
+  eq(answer.context.dependents.map((row: { id: string }) => row.id), ['n1.ts', 'n2.ts'], 'only in-depth rows emitted')
+  const depth = answer.omissions.find((row: { section: string; reason: string }) => row.section === 'dependents' && row.reason === 'depth')
+  eq(depth.omitted, 1, 'only the immediate unexpanded boundary is counted')
+  eq(depth.deeper, 'unscanned', 'deeper closure is explicitly unknown')
+})
+
+check('context packet makes unknown ids, unknown tests, and stale Flow facts explicit', () => {
+  const unknownId = JSON.parse(compileFixturePacket(['src/not-real.ts']).json).answer
+  eq(unknownId.scope.seeds, [], 'unknown exact id never fuzzy-resolves')
+  eq(unknownId.scope.unknown, ['src/not-real.ts'], 'unknown exact id is returned verbatim')
+
+  const loneNode = { id: 'src/lone.ts', kind: 'file', name: 'lone.ts', file: 'src/lone.ts', dir: 'src', module: 'src', line: 1, exported: false, isTest: false, tested: false, testedHow: 'none' }
+  const noTests = core.indexGraph({ meta: { schemaVersion: 7 }, nodes: [loneNode], edges: [], adjacency: { 'src/lone.ts': { dependsOn: [], dependedOnBy: [] } } } as Graph)
+  const unknownTests = JSON.parse(compileContextPacket(noTests, packetFreshness, { status: 'unavailable', reason: 'no overlay' }, { mode: 'nodes', ids: ['src/lone.ts'], maxDepth: 3, budgetBytes: 100_000 }).json).answer
+  eq(unknownTests.tests.status, 'unknown', 'zero test edges means knowledge unknown, never proven no tests')
+  eq(unknownTests.tests.total, null, 'unknown test knowledge has no fabricated zero count')
+
+  const stale = JSON.parse(compileContextPacket(core.indexGraph(flowGraph), packetFreshness, { status: 'stale', reason: 'flow input moved' }, { mode: 'nodes', ids: ['src/entrypoint.ts'], maxDepth: 3, budgetBytes: 100_000 }).json).answer
+  eq(stale.flow.status, 'stale', 'semantic staleness remains independent')
+  eq(stale.flow.entries, [], 'no stale trigger/fact/gap leaks into structural context')
+  eq(stale.flow.stories, [], 'no stale complete flow story leaks into structural context')
+  ok(stale.scope.seeds.length === 1, 'structural evidence remains usable')
+})
+
+check('context packet includes only structurally matched available Flow entries with original evidence', () => {
+  const available = JSON.parse(compileContextPacket(core.indexGraph(flowGraph), packetFreshness, { status: 'available', atlas: flowAtlas }, { mode: 'nodes', ids: ['src/entrypoint.ts'], maxDepth: 3, budgetBytes: 100_000 }).json).answer
+  eq(available.flow.status, 'available', 'overlay status')
+  eq(available.flow.entries.length, 1, 'the exact seed-matched entry is selected')
+  eq(available.flow.entries[0].facts[0].evidence.class, 'exact', 'Flow evidence class is preserved verbatim')
+  eq(available.flow.coverage.effects.status, 'unavailable', 'unknown effects stay unavailable, not zero')
+  eq(available.graph.artifactFingerprint, available.flow.artifactFingerprint, 'one canonical fingerprint: the packet and its paired overlay can never disagree about the same build')
+})
+
+const compileDeclaredContext = (ids: string[], budgetBytes = 1_000_000, maxDepth = 3, atlas: any = declaredAtlas) =>
+  compileContextPacket(core.indexGraph(declaredGraph), packetFreshness, { status: 'available', atlas }, { mode: 'nodes', ids, maxDepth, budgetBytes })
+
+check('context packet carries one complete authored flow story with endpoint evidence and matched-step relation', () => {
+  const answer = JSON.parse(compileDeclaredContext(['src/entrypoint.ts']).json).answer
+  eq(answer.flow.stories.length, 1, 'the seed-intersecting complete flow is emitted')
+  const story = answer.flow.stories[0]
+  eq(story.flow.steps.map((step: { nodeId: string }) => step.nodeId), ['src/entrypoint.ts', 'src/core.ts#coreFn'], 'authored step order is preserved verbatim')
+  eq(story.trigger.id, story.flow.triggerId, 'story carries its canonical trigger')
+  eq(story.terminalEffects.map((effect: { id: string }) => effect.id), story.flow.terminalEffectIds, 'story carries every terminal effect in canonical order')
+  const subjects = new Set(story.facts.map((fact: { subjectId: string }) => fact.subjectId))
+  ok(subjects.has(story.trigger.id), 'trigger supporting fact is carried')
+  ok(subjects.has(story.flow.id), 'flow step facts are carried')
+  ok(story.terminalEffects.every((effect: { id: string }) => subjects.has(effect.id)), 'terminal effect supporting facts are carried')
+  eq(story.matchedSteps, [{ index: 0, nodeId: 'src/entrypoint.ts', relation: { confidence: 'exact', depth: 0, id: 'src/entrypoint.ts', path: [], scope: 'seed' }, role: 'schedule boundary' }], 'matched step explains its exact in-depth scope relation')
+  eq(answer.flow.selection.inScopeFlows, 1, 'selection metadata counts the emitted story candidate')
+})
+
+check('context flow selection excludes unrelated flows and counts boundary-only matches without emitting them', () => {
+  const unrelated = JSON.parse(compileDeclaredContext(['src/loop-a.ts'], 1_000_000, 1).json).answer
+  eq(unrelated.flow.selection.projectFlows, 1, 'project flow catalog remains disclosed')
+  eq(unrelated.flow.selection.inScopeFlows, 0, 'unrelated authored flow is not selected')
+  eq(unrelated.flow.stories, [], 'unrelated flow evidence is not emitted')
+
+  const boundary = JSON.parse(compileDeclaredContext(['src/app.ts'], 1_000_000, 1).json).answer
+  eq(boundary.flow.selection.inScopeFlows, 0, 'next-depth-only flow is not emitted')
+  eq(boundary.flow.selection.depthBoundaryFlows, 1, 'next-depth-only flow is counted once')
+  eq(boundary.flow.selection.matchedFlowsThroughBoundary, 1, 'selection total includes the explicit boundary count')
+  eq(boundary.flow.stories, [], 'boundary-only story bytes are withheld')
+  const omission = boundary.omissions.find((row: { section: string; reason: string }) => row.section === 'flow.stories' && row.reason === 'depth')
+  eq(omission.omitted, 1, 'boundary-only story has an explicit depth omission')
+  eq(omission.deeper, 'unscanned', 'no deeper closure is implied')
+})
+
+const storyAtlasWithGaps = (() => {
+  const atlas = JSON.parse(JSON.stringify(declaredAtlas))
+  const flow = atlas.flows[0]
+  const trigger = atlas.triggers.find((item: { id: string }) => item.id === flow.triggerId)
+  const effect = atlas.effects.find((item: { id: string }) => flow.terminalEffectIds.includes(item.id))
+  const source = JSON.parse(JSON.stringify(atlas.facts.find((fact: { subjectId: string }) => fact.subjectId === flow.id).evidence.source))
+  const additions = [
+    { id: 'gap:story-trigger', kind: 'dynamic_dispatch', subjectId: trigger.id, source, explanation: 'trigger detail gap' },
+    { id: 'gap:story-effect', kind: 'dynamic_dispatch', subjectId: effect.id, source, explanation: 'effect detail gap' },
+    { id: 'gap:story-flow', kind: 'dynamic_dispatch', subjectId: flow.id, source, explanation: 'flow detail gap' },
+  ]
+  trigger.gapIds.push('gap:story-trigger')
+  trigger.gapIds.sort()
+  flow.gapIds.push('gap:story-flow')
+  flow.gapIds.sort()
+  flow.coverage.gaps = flow.gapIds.length
+  atlas.gaps.push(...additions)
+  atlas.gaps.sort((a: { id: string }, b: { id: string }) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  return atlas
+})()
+
+check('context flow story carries canonical trigger/effect/flow gaps and is atlas-order invariant', () => {
+  eq(validateFlowAtlas(storyAtlasWithGaps, declaredGraph), [], 'enriched story atlas remains contract-valid')
+  const canonical = compileDeclaredContext(['src/entrypoint.ts'], 1_000_000, 3, storyAtlasWithGaps).json
+  const story = JSON.parse(canonical).answer.flow.stories[0]
+  eq(story.gaps.map((gap: { id: string }) => gap.id), ['gap:story-effect', 'gap:story-flow', 'gap:story-trigger'], 'all endpoint/flow-owned gaps are carried canonically')
+  eq(story.facts.map((fact: { id: string }) => fact.id), [...story.facts.map((fact: { id: string }) => fact.id)].sort(), 'all supporting facts are canonical by id')
+
+  const permuted = JSON.parse(JSON.stringify(storyAtlasWithGaps))
+  permuted.triggers.reverse(); permuted.effects.reverse(); permuted.facts.reverse(); permuted.flows.reverse(); permuted.gaps.reverse()
+  for (const trigger of permuted.triggers) { trigger.factIds.reverse(); trigger.gapIds.reverse() }
+  for (const effect of permuted.effects) effect.factIds.reverse()
+  for (const flow of permuted.flows) { flow.factIds.reverse(); flow.gapIds.reverse(); flow.terminalEffectIds.reverse() }
+  const reordered = compileDeclaredContext(['src/entrypoint.ts'], 1_000_000, 3, permuted).json
+  eq(reordered, canonical, 'catalog/id permutations cannot change story packet bytes; authored step order was not permuted')
+})
+
+check('context flow stories are optional monotonic budget atoms with explicit omissions and compact refusals', () => {
+  const full = compileDeclaredContext(['src/core.ts'])
+  const fullAnswer = JSON.parse(full.json).answer
+  eq(fullAnswer.flow.stories.length, 1, 'large budget includes the relevant story')
+  const floor = compileDeclaredContext(['src/core.ts'], full.minimumRequiredBytes)
+  eq(floor.status, 'ok', 'reported mandatory floor still succeeds')
+  const floorAnswer = JSON.parse(floor.json).answer
+  eq(floorAnswer.tests.items, fullAnswer.tests.items, 'mandatory tests are identical at floor and full budgets')
+  const budgetOmission = floorAnswer.omissions.find((row: { section: string; reason: string }) => row.section === 'flow.stories' && row.reason === 'budget')
+  eq(budgetOmission.omitted, 1, 'floor packet explicitly counts the omitted story')
+
+  let previous = new Set<string>()
+  const span = Math.max(1, full.usedBytes - full.minimumRequiredBytes)
+  const budgets = [...new Set([0, 1, 2, 3, 4].map((part) => full.minimumRequiredBytes + Math.floor(span * part / 4)).concat(full.usedBytes))].sort((a, b) => a - b)
+  for (const budget of budgets) {
+    const result = compileDeclaredContext(['src/core.ts'], budget)
+    eq(result.status, 'ok', 'checkpoint budget succeeds: ' + budget)
+    ok(result.usedBytes <= budget, 'checkpoint respects hard byte cap: ' + budget)
+    const answer = JSON.parse(result.json).answer
+    eq(answer.tests.items, fullAnswer.tests.items, 'checkpoint cannot trim mandatory tests: ' + budget)
+    const current = new Set<string>(answer.flow.stories.map((story: { flow: { id: string } }) => story.flow.id))
+    ok([...previous].every((id) => current.has(id)), 'larger budget never evicts an earlier story atom')
+    previous = current
+  }
+
+  const refused = compileDeclaredContext(['src/core.ts'], 1)
+  eq(refused.status, 'budget_too_small', 'impossible cap returns the compact refusal')
+  const refusedAnswer = JSON.parse(refused.json).answer
+  eq(refusedAnswer.flow.counts.stories, 1, 'compact refusal counts the withheld in-scope story')
+  ok(refusedAnswer.withheld.some((row: { section: string; count: number }) => row.section === 'flow.stories' && row.count === 1), 'compact refusal names the withheld story section')
+  ok(!refused.json.includes('flow:declared:scheduled-result'), 'compact refusal leaks no flow identity')
+})
+
+check('available Flow packet canonicalizes atlas arrays and trigger fact/gap id order', () => {
+  const atlasA = JSON.parse(JSON.stringify(flowAtlas))
+  const trigger = atlasA.triggers[0]
+  const fact2 = { ...JSON.parse(JSON.stringify(atlasA.facts[0])), id: 'fact:zzz', subjectId: trigger.id }
+  const gap1 = { id: 'gap:aaa', kind: 'dynamic_dispatch', subjectId: trigger.id, source: JSON.parse(JSON.stringify(atlasA.facts[0].evidence.source)), explanation: 'dynamic boundary a' }
+  const gap2 = { ...gap1, id: 'gap:zzz', explanation: 'dynamic boundary z' }
+  atlasA.facts.push(fact2)
+  atlasA.gaps.push(gap1, gap2)
+  trigger.factIds = [fact2.id, ...trigger.factIds]
+  trigger.gapIds = [gap2.id, gap1.id]
+  const atlasB = JSON.parse(JSON.stringify(atlasA))
+  atlasB.triggers.reverse(); atlasB.facts.reverse(); atlasB.gaps.reverse()
+  for (const item of atlasB.triggers) { item.factIds.reverse(); item.gapIds.reverse() }
+  const compile = (atlas: any) => compileContextPacket(core.indexGraph(flowGraph), packetFreshness, { status: 'available', atlas }, { mode: 'nodes', ids: ['src/entrypoint.ts'], maxDepth: 3, budgetBytes: 100_000 }).json
+  const a = compile(atlasA), b = compile(atlasB)
+  eq(b, a, 'available atlas permutations produce byte-identical packets')
+  const entry = JSON.parse(a).answer.flow.entries[0]
+  eq(entry.trigger.factIds, [...entry.trigger.factIds].sort(), 'trigger fact ids canonicalized')
+  eq(entry.trigger.gapIds, [...entry.trigger.gapIds].sort(), 'trigger gap ids canonicalized')
+})
 
 process.stdout.write('\ntested tiers (the honesty signal):\n')
 check('coreFn = symbol tested (a test imports it by name)', () => eq(node('src/core.ts#coreFn').testedHow, 'symbol', 'coreFn testedHow'))
@@ -220,6 +1307,8 @@ check('isIgnoredSource: build artifacts ignored, but a target’s own webway/ di
   ok(isIgnoredSource('/proj/.git/hooks/x.ts'), '.git ignored')
   ok(isIgnoredSource('/proj/src/foo.d.ts'), 'declaration files ignored')
   ok(!isIgnoredSource('/proj/src/app.ts'), 'normal source kept')
+  ok(isIgnoredSource('/proj/.webway/webway.cache.json'), 'webway’s own artifact dir ignored (committed .webway must not leak into impact/rank)')
+  ok(!isIgnoredSource('/proj/src/webway/x.ts'), 'dot-anchored: a webway/ SOURCE dir is still analysed')
 })
 check('stripModuleExports: strips only statement-leading export, mid-line text survives', () => {
   const input = '// tools export things\nexport const keep = 1\nconst s = "export inside string"\n'
@@ -233,6 +1322,7 @@ delete env2.WEBWAY_OUT
 check('default build writes artifacts into <root>/.webway/', () => {
   execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build.ts'), FIXTURE], { env: env2, stdio: 'pipe' })
   ok(fs.existsSync(path.join(FIXTURE, '.webway', 'webway.json')), '.webway/webway.json exists')
+  ok(fs.existsSync(path.join(FIXTURE, '.webway', 'flow.json')), '.webway/flow.json exists')
   ok(fs.existsSync(path.join(FIXTURE, '.webway', 'webway.html')), '.webway/webway.html exists')
 })
 check('query finds the graph by cwd (stats exits 0 from inside the project)', () => {
@@ -261,6 +1351,66 @@ check('npm run bundle emits dist/query.js and dist/build.js', () => {
 })
 check('node dist/query.js stats runs from inside the project (exit 0)', () => {
   execFileSync(process.execPath, [path.join(TOOL_DIR, 'dist', 'query.js'), 'stats'], { cwd: FIXTURE, stdio: 'pipe' })
+})
+
+process.stdout.write('\npackage integrity (0.6.0):\n')
+check('package, lockfile, contract, and typed exports are release-consistent', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(TOOL_DIR, 'package.json'), 'utf8')) as {
+    version: string
+    files: string[]
+    exports: Record<string, string | { types?: string; default?: string }>
+  }
+  const lock = JSON.parse(fs.readFileSync(path.join(TOOL_DIR, 'package-lock.json'), 'utf8')) as {
+    version: string
+    packages: Record<string, { version?: string }>
+  }
+  eq(pkg.version, '0.6.0', 'the intended batch version is published')
+  eq(lock.version, pkg.version, 'lockfile top-level version matches package.json')
+  eq(lock.packages['']?.version, pkg.version, 'lockfile root package version matches package.json')
+  ok(pkg.files.includes('SPEC.md'), 'the producer contract is included in the package allowlist')
+  ok(pkg.files.includes('FLOW-SPEC.md'), 'the Flow Atlas contract is included in the package allowlist')
+  ok(pkg.files.includes('webway.flows.example.json'), 'the reviewed flow declaration example is included in the package allowlist')
+  for (const key of ['./schema', './graph-core', './flow']) {
+    const entry = pkg.exports[key] as { types?: string; default?: string }
+    ok(typeof entry.types === 'string' && fs.existsSync(path.join(TOOL_DIR, entry.types)), key + ' has a shipped type entry')
+    ok(typeof entry.default === 'string' && fs.existsSync(path.join(TOOL_DIR, entry.default)), key + ' has a built runtime entry')
+  }
+
+  const packed = spawnSync('npm', ['pack', '--dry-run', '--ignore-scripts', '--json'], { cwd: TOOL_DIR, encoding: 'utf8' })
+  eq(packed.status, 0, 'npm pack dry-run succeeds, stderr: ' + packed.stderr)
+  const report = JSON.parse(packed.stdout) as Array<{ files: Array<{ path: string }> }>
+  const paths = new Set(report[0]!.files.map((f) => f.path))
+  ok(paths.has('SPEC.md'), 'the actual tarball contains SPEC.md')
+  ok(paths.has('FLOW-SPEC.md'), 'the actual tarball contains FLOW-SPEC.md')
+  ok(paths.has('webway.flows.example.json'), 'the actual tarball contains the reviewed flow declaration example')
+  ok(paths.has('src/graph-core.d.ts'), 'the actual tarball contains graph-core declarations')
+  ok(paths.has('src/flow-public.d.ts'), 'the actual tarball contains dependency-light Flow Atlas declarations')
+  ok(paths.has('dist/flow.js'), 'the actual tarball contains the Flow Atlas runtime')
+})
+check('a strict TypeScript consumer resolves all public entrypoints', () => {
+  const tree = path.join(WORK, 'package-types')
+  fs.mkdirSync(path.join(tree, 'node_modules'), { recursive: true })
+  fs.symlinkSync(TOOL_DIR, path.join(tree, 'node_modules', 'webway'), 'dir')
+  const consumer = path.join(tree, 'consumer.ts')
+  fs.writeFileSync(consumer, [
+    "import { SCHEMA_VERSION, type Graph } from 'webway/schema'",
+    "import { blast, indexGraph, type WalkResult } from 'webway/graph-core'",
+    "import { FLOW_SCHEMA_VERSION, type FlowAtlas } from 'webway/flow'",
+    'declare const graph: Graph',
+    'declare const atlas: FlowAtlas',
+    'const result: WalkResult = blast(indexGraph(graph), \'src/app.ts\')',
+    'void [SCHEMA_VERSION, FLOW_SCHEMA_VERSION, result, atlas]',
+    '',
+  ].join('\n'))
+  const t = spawnSync(path.join(TOOL_DIR, 'node_modules', '.bin', 'tsc'), [
+    consumer,
+    '--noEmit',
+    '--strict',
+    '--module', 'esnext',
+    '--moduleResolution', 'bundler',
+    '--target', 'es2022',
+  ], { cwd: tree, encoding: 'utf8' })
+  eq(t.status, 0, 'strict consumer typechecks, stdout: ' + t.stdout + ' stderr: ' + t.stderr)
 })
 
 process.stdout.write('\naffected tests (S3):\n')
@@ -461,6 +1611,9 @@ check('impact --staged surfaces a staged NON-ASCII filename (F1: git -z, not dro
   const stdout = execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'impact', '--staged', '--json'], { cwd: g, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   const parsed = JSON.parse(stdout) as { answer: { seeds: string[] } }
   ok(parsed.answer.seeds.includes('café.ts'), 'the staged non-ASCII filename appears as a seed (git -z passes it verbatim; quotePath would drop it)')
+  const context = JSON.parse(execFileSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'context', '--staged', '--budget-bytes', '100000'], { cwd: g, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))
+  eq(context.answer.scope.mode, 'staged', 'context reuses the explicit staged scope')
+  ok(context.answer.scope.seeds.some((seed: { id: string }) => seed.id === 'café.ts'), 'staged context keeps the exact non-ASCII graph id')
 })
 check('impact --since <bad-ref> names the unknown ref (not "git unavailable")', () => {
   const g = path.join(WORK, 'f1-nonascii')
@@ -524,13 +1677,43 @@ check('a </script> in a file path cannot break out of the data island — any ta
   // lowercase-only escape missed.
   const evil = 'x</SCRIPT><img src=x onerror=alert(1)>.ts'
   const g = { meta: {}, nodes: [{ id: evil, kind: 'file', name: 'x', file: evil, dir: 'x<', module: 'x<', line: 1, exported: true, isTest: false, tested: false, testedHow: 'none' }], edges: [], adjacency: {} }
-  writeViewerHtml(g as never, TOOL_DIR, outDir) // uses the REAL viewer/ template + graph-core
+  const maliciousFlow = { schemaVersion: 1, triggers: [{ id: 'trigger:evil', name: evil, target: evil }] }
+  writeViewerHtml(g as never, TOOL_DIR, outDir, maliciousFlow as never) // uses the REAL viewer/ template + graph-core
   const html = fs.readFileSync(path.join(outDir, 'webway.html'), 'utf8')
-  const marker = 'id="graph-data" type="application/json">'
-  const s = html.indexOf(marker) + marker.length
-  const island = html.slice(s, html.indexOf('</script>', s))
-  ok(island.indexOf('<') === -1, 'no raw < survives in the data island (every < escaped to the \\u003c JSON escape)')
-  ok(island.indexOf('\\u003c') >= 0, 'the path\'s < was neutralized to \\u003c')
+  for (const hook of ['id="projectOverview"', 'id="projectEntries"', 'id="projectArchitecture"', 'id="projectKnowledge"', 'id="dependencySummary"']) {
+    ok(html.includes(hook), 'human viewer hook emitted: ' + hook)
+  }
+  ok(html.includes('const buildProjectViewModel'), 'pure project read model is inlined')
+  ok(!html.includes('/*__PROJECT_VIEW__*/'), 'project read-model placeholder was replaced')
+  for (const id of ['graph-data', 'flow-data']) {
+    const marker = 'id="' + id + '" type="application/json">'
+    const s = html.indexOf(marker) + marker.length
+    const island = html.slice(s, html.indexOf('</script>', s))
+    ok(island.indexOf('<') === -1, 'no raw < survives in the ' + id + ' island (every < escaped to the \\u003c JSON escape)')
+    ok(island.indexOf('\\u003c') >= 0, id + ' neutralized the attacker-controlled < to \\u003c')
+  }
+})
+
+check('analysed-repo content containing a template marker cannot hijack a data-island slot', () => {
+  const outDir = path.join(WORK, 'viewer-marker')
+  fs.mkdirSync(outDir, { recursive: true })
+  // The payloads are spliced between pre-sliced template segments, so a marker-shaped string INSIDE the graph
+  // data must land verbatim instead of being replaced by the flow payload.
+  const note = 'this repo note mentions /*__FLOW_DATA__*/ and /*__GRAPH_DATA__*/ literally'
+  const g = { meta: { note }, nodes: [{ id: 'a.ts', kind: 'file', name: 'a', file: 'a.ts', dir: '', module: '', line: 1, exported: true, isTest: false, tested: false, testedHow: 'none' }], edges: [], adjacency: {} }
+  const flow = { schemaVersion: 1, triggers: [], effects: [], flows: [], facts: [], gaps: [] }
+  writeViewerHtml(g as never, TOOL_DIR, outDir, flow as never)
+  const html = fs.readFileSync(path.join(outDir, 'webway.html'), 'utf8')
+  const islandOf = (id: string) => {
+    const marker = 'id="' + id + '" type="application/json">'
+    const s = html.indexOf(marker) + marker.length
+    return html.slice(s, html.indexOf('</script>', s))
+  }
+  const graphIsland = JSON.parse(islandOf('graph-data'))
+  eq(graphIsland.meta.note, note, 'marker-shaped repo content survives verbatim inside the graph island')
+  const flowIsland = JSON.parse(islandOf('flow-data'))
+  eq(flowIsland.schemaVersion, 1, 'the flow island still carries the real flow payload, not a corrupted splice')
+  ok(!html.includes('/*__GRAPH_CORE__*/') && !html.includes('/*__PROJECT_VIEW__*/'), 'every template slot was filled exactly once')
 })
 
 process.stdout.write('\ncomputeCycles (extracted Tarjan):\n')
@@ -552,8 +1735,9 @@ process.stdout.write('\ncontinuity fold (2b):\n')
 check('extractor fold covers build.ts import closure (list + src/build/ + allowlist)', () => {
   const SRC = path.join(TOOL_DIR, 'src')
   const FOLDED = ['build.ts', 'manifest.ts', 'continuity.ts', 'scc.ts'] // hashed by name in continuity.ts's EXTRACTOR_FILES
-  // which-project / where-written / how-spawned / packaging-only / version-folded-separately / read-side engine
-  const ALLOWED_NON_CONTENT = ['root.ts', 'paths.ts', 'runner.ts', 'inline-viewer.ts', 'schema.ts', 'graph-core.mjs']
+  // which-project / where-written / how-spawned / packaging-only / separately versioned flow overlay /
+  // version-folded-separately / read-side engine
+  const ALLOWED_NON_CONTENT = ['root.ts', 'paths.ts', 'runner.ts', 'inline-viewer.ts', 'flow.ts', 'flow/declarations.ts', 'schema.ts', 'graph-core.mjs']
 
   // '.ts' default; '.mjs' catches graph-core.mjs. Bare (extensionless) specifiers get an extension appended.
   const resolveLocal = (fromAbs: string, spec: string): string | null => {
@@ -741,6 +1925,25 @@ const warmVsCold = (tree: string, tag: string) => {
   return wb
 }
 
+process.stdout.write('\ntest convention accuracy:\n')
+check('the singular test/ root is a test boundary even without .test/.spec in the filename', () => {
+  const t = mkTree('singular-test-root', {
+    'test/check.ts': "import { coreFn } from '../src/core'\nvoid coreFn()\n",
+    'src/test/helper.ts': "import { coreFn } from '../core'\nexport const helper = coreFn\n",
+  })
+  buildTree(t)
+  const g = readGraph(path.join(t, '.webway')) as {
+    nodes: Array<{ id: string; kind: string; isTest: boolean }>
+    edges: Array<{ from: string; to: string; kind: string }>
+  }
+  const n = g.nodes.find((x) => x.id === 'test/check.ts')
+  ok(!!n && n.kind === 'test' && n.isTest, 'test/check.ts is classified as a test node')
+  ok(g.edges.some((e) => e.from === 'test/check.ts' && e.to === 'src/core.ts' && e.kind === 'tests'), 'its import becomes a tests edge')
+  const nested = g.nodes.find((x) => x.id === 'src/test/helper.ts')
+  ok(!!nested && nested.kind === 'file' && !nested.isTest, 'a nested src/test/ directory remains ordinary production code')
+  ok(g.edges.some((e) => e.from === 'src/test/helper.ts' && e.to === 'src/core.ts' && e.kind === 'imports'), 'the nested production import stays an imports edge')
+})
+
 check('body-only edit re-derives exactly one file (warm ≡ cold)', () => {
   const t = mkTree('body')
   const cold0 = buildTree(t) // initial cold build seeds the cache
@@ -776,6 +1979,25 @@ check('sidecar-only change reassembles with NO program', () => {
   eq(wb.checkerFiles, 0, 'no compiler program created at all')
   const coreNode = readGraph(path.join(t, '.webway')).nodes.find((n: { id: string }) => n.id === 'src/core.ts')
   eq(coreNode.annotations?.owner, 'team-y', 'the warm graph applied the new annotation')
+})
+check('reviewed flow sidecar is manifested and rebuilds without a compiler program', () => {
+  const t = mkTree('flow-sidecar', {
+    'webway.flows.json': JSON.stringify({ schemaVersion: 1, triggers: [], effects: [], flows: [] }),
+  })
+  buildTree(t)
+  const initial = readGraph(path.join(t, '.webway'))
+  ok('webway.flows.json' in initial.meta.manifest, 'reviewed flow declarations are tracked in graph.meta.manifest')
+  fs.writeFileSync(path.join(t, 'webway.flows.json'), JSON.stringify({
+    schemaVersion: 1,
+    triggers: [{ id: 'tick', kind: 'schedule', name: 'Tick', target: 'cron:* * * * *', entryNodeId: 'src/entrypoint.ts' }],
+    effects: [],
+    flows: [],
+  }))
+  const wb = warmVsCold(t, 'flow-sidecar')
+  eq(wb.rederived, 0, 'flow-only change reuses every extracted file')
+  eq(wb.checkerFiles, 0, 'flow-only change creates no compiler program')
+  const atlas = JSON.parse(fs.readFileSync(path.join(t, '.webway', 'flow.json'), 'utf8'))
+  eq(atlas.coverage.triggerKinds.schedule.count, 1, 'warm flow overlay includes the reviewed declaration')
 })
 check('no-op rebuild is program-free and advances builtAt', () => {
   const t = mkTree('noop')
@@ -1051,6 +2273,40 @@ check('runQuery returns exit 2 + pick-list without killing the process', () => {
   eq(r.exit, 2, 'ambiguous id yields exit 2, not a process kill')
   ok(r.stderr.includes('Ambiguous'), 'stderr carries the pick-list')
 })
+check('an unknown query verb is named and exits 1', () => {
+  const r = runQuery(['definitely-not-a-command'], new GraphSession(FIXTURE))
+  eq(r.exit, 1, 'unknown verbs are usage failures')
+  ok(r.stderr.includes('unknown command: definitely-not-a-command'), 'stderr names the invalid verb')
+  ok(r.stdout.includes('webway —'), 'stdout still carries usage guidance')
+})
+check('context query accepts exact ids and returns its one canonical JSON face', () => {
+  const r = runQuery(['context', '--id', 'src/core.ts', '--budget-bytes', '12000', '--depth', '2'], new GraphSession(FIXTURE))
+  eq(r.exit, 0, 'context exits 0, stderr: ' + r.stderr)
+  const envelope = JSON.parse(r.stdout)
+  eq(envelope.answer.scope.mode, 'nodes', 'explicit exact-id scope')
+  eq(envelope.answer.scope.seeds[0].id, 'src/core.ts', 'exact node retained')
+  ok(envelope.answer.budget.usedBytes <= 12000, 'successful JSON payload respects the hard byte cap')
+  eq(r.stdout.trim(), stableStringify(envelope), 'context payload is canonical JSON')
+})
+check('context query rejects malformed budgets/depth and conflicting scopes before compiling', () => {
+  for (const argv of [
+    ['context', '--id', 'src/core.ts'],
+    ['context', '--id', 'src/core.ts', '--budget-bytes', 'NaN'],
+    ['context', '--id', 'src/core.ts', '--budget-bytes', '1000', '--depth', '0'],
+    ['context', '--id', 'src/core.ts', '--staged', '--budget-bytes', '1000'],
+    ['context', '--staged', '--since', 'HEAD', '--budget-bytes', '1000'],
+    ['context', '--stage', '--budget-bytes', '1000'],
+    ['context', '--id', 'src/core.ts', '--cap', '2', '--budget-bytes', '1000'],
+    ['context', '--id', 'src/core.ts', '--depth', '1', '--depth', '2', '--budget-bytes', '1000'],
+    ['context', '--staged', '--staged', '--budget-bytes', '1000'],
+    ['context', '--since', 'HEAD', '--since', 'HEAD~1', '--budget-bytes', '1000'],
+    ['context', '--id', 'src/core.ts', '--budget-bytes', '1000', '--budget-bytes', '2000'],
+    ['context', '--id', 'src/core.ts', '--budget-bytes', '1000', '--json', '--json'],
+  ]) {
+    const r = runQuery(argv, new GraphSession(FIXTURE))
+    eq(r.exit, 1, 'invalid context request exits 1: ' + argv.join(' '))
+  }
+})
 
 process.stdout.write('\ndaemon core (W3-2):\n')
 // A minimal no-regex raw client run under `node -e`: connect to argv[1], write argv[2] + newline, print the first
@@ -1161,7 +2417,7 @@ buildTree(we1)
 const we1Sock = daemonSockPath(we1)
 const we1Proc = startRaw(we1)
 try {
-  check('equivalence matrix: stdout+stderr+exit identical, direct vs daemon (16 rows)', () => {
+  check('equivalence matrix: stdout+stderr+exit identical, direct vs daemon (including context)', () => {
     waitReady(we1Sock) // inside the check so a never-ready daemon is a contained FAIL, not a suite abort
     // Byte-stable rows only: a fresh tree banners '# webway fresh' both arms; default impact prints 'no source changes
     // detected' both arms (richer impact is covered direct by S4). The daemon watches (W3-4), but the matrix only reads
@@ -1179,7 +2435,11 @@ try {
       ['untested'],
       ['dead', '--json'],
       ['cycles'],
+      ['entries'], ['entries', '--json'],
+      ['flows'], ['flows', '--json'],
       ['impact'], ['impact', '--json'],
+      ['rank'], ['rank', '--json'],
+      ['context', '--id', 'src/core.ts', '--budget-bytes', '12000', '--depth', '2'],
     ]
     for (const row of rows) {
       const direct = cli(we1, row, 'off')
@@ -1276,8 +2536,10 @@ check('require mode: exit 1 without a daemon for served verbs; non-served verbs 
   eq(served.status, 1, 'require without a reachable daemon fails a served verb')
   ok(served.stderr.includes('daemon required'), 'the failure names the requirement')
   const nonServed = cli(we2, ['nonsenseverb'], 'require')
-  eq(nonServed.status, 0, 'a non-served verb bypasses require and runs direct')
+  eq(nonServed.status, 1, 'a non-served verb bypasses require, runs direct, and keeps its usage-error exit')
   ok(nonServed.stdout.includes('webway —'), 'the non-served verb printed usage direct')
+  ok(nonServed.stderr.includes('unknown command: nonsenseverb'), 'the direct path names the invalid verb')
+  ok(!nonServed.stderr.includes('daemon required'), 'require mode does not misclassify a non-served verb')
 })
 
 process.stdout.write('\nwatcher face (W3-4):\n')
@@ -1378,12 +2640,21 @@ check('initialized notification is ignored; ping answers', () => {
   eq(res[1].id, 2, 'the second response is the ping (id 2)')
   eq(res[1].result, {}, 'ping result deep-equals {}')
 })
-check('tools/list is the curated 10 with object schemas', () => {
+check('tools/list includes the bounded context operation with strict object schemas', () => {
   const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/list' }])
   const tools: any[] = res[0].result.tools
-  eq([...tools.map((t) => t.name)].sort(), ['blast', 'cycles', 'dead', 'deps', 'find', 'impact', 'node', 'stats', 'tests', 'untested'], 'the 10 curated tool names')
+  eq([...tools.map((t) => t.name)].sort(), ['blast', 'context', 'cycles', 'dead', 'deps', 'entries', 'find', 'flows', 'impact', 'node', 'rank', 'stats', 'tests', 'untested'], 'the 14 curated tool names')
   ok(tools.every((t) => typeof t.description === 'string' && t.description.length > 0 && t.inputSchema.type === 'object' && t.inputSchema.additionalProperties === false), 'every entry has a nonempty description + an object schema (additionalProperties false)')
   eq(tools.find((t) => t.name === 'blast').inputSchema.required, ['id'], 'blast requires exactly id')
+  eq(tools.find((t) => t.name === 'context').inputSchema.required, ['budgetBytes'], 'context requires the explicit byte budget')
+})
+check('tools/call entries returns Flow Atlas coverage in the shared envelope', () => {
+  const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'entries', arguments: {} } }])
+  ok(!res[0].result.isError, 'entries call succeeds')
+  const env = JSON.parse(res[0].result.content[0].text)
+  eq(env.answer.status, 'available', 'the generated overlay is available')
+  eq(env.answer.coverage.cli_command.status, 'partial', 'package bin was scanned without claiming all CLI knowledge')
+  eq(env.answer.coverage.http_route.status, 'unavailable', 'HTTP route extraction remains explicitly unavailable')
 })
 check('tools/call blast returns the envelope as text', () => {
   const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'blast', arguments: { id: 'src/core.ts' } } }])
@@ -1392,6 +2663,32 @@ check('tools/call blast returns the envelope as text', () => {
   eq(env.v, 1, 'the tool text IS the v1 envelope')
   ok(env.freshness !== undefined && env.freshness !== null, 'the envelope carries freshness (it rides inside the answer, not a banner)')
   eq(env.answer.directCount, 2, 'blast(src/core.ts) has 2 direct dependents (pinned by the fixture)')
+})
+check('tools/call context is byte-identical to the direct CLI payload', () => {
+  const args = ['context', '--id', 'src/core.ts', '--depth', '2', '--budget-bytes', '12000', '--json']
+  const direct = cli(wm1, args, 'off')
+  eq(direct.status, 0, 'direct context succeeds')
+  const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'context', arguments: { ids: ['src/core.ts'], depth: 2, budgetBytes: 12000 } } }])
+  ok(!res[0].result.isError, 'context MCP call succeeds')
+  eq(res[0].result.content[0].text, direct.stdout.trim(), 'MCP transports the exact canonical CLI JSON bytes')
+})
+check('tools/call context returns compact budget_too_small data, not an RPC error or test list', () => {
+  const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'context', arguments: { ids: ['src/core.ts'], budgetBytes: 1 } } }])
+  ok(!res[0].result.isError, 'budget refusal is a typed context answer')
+  const answer = JSON.parse(res[0].result.content[0].text).answer
+  eq(answer.status, 'budget_too_small', 'typed status')
+  eq(answer.tests.items, undefined, 'MCP refusal carries no unbounded test list')
+  ok(answer.withheld.some((row: { section: string }) => row.section === 'tests.items'), 'withheld test count remains machine-readable')
+})
+check('tools/call enforces additionalProperties false instead of silently dropping typos', () => {
+  const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'context', arguments: { budgetBytes: 12000, budgetByte: 99 } } }])
+  eq(res[0].error.code, -32602, 'unknown argument is an invalid-params error')
+  ok(res[0].error.message.includes('unknown argument: budgetByte'), 'error names the typo')
+})
+check('tools/call context preserves invalid zero values for the CLI validator', () => {
+  const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'context', arguments: { depth: 0, budgetBytes: 12000 } } }])
+  eq(res[0].result.isError, true, 'invalid context depth is a tool error, not silently defaulted')
+  ok(res[0].result.content[0].text.includes('--depth must be a positive safe integer'), 'CLI validation message rides through MCP')
 })
 check('unresolved id -> isError with the pick-list message and exit 2', () => {
   const res: any[] = mcpSession(wm1, [{ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'blast', arguments: { id: 'zzz-nope' } } }])
@@ -1637,6 +2934,714 @@ check('B2 wrong-shape server: a shape-invalid response -> direct answer + exactl
   } finally {
     try { fake.kill('SIGKILL') } catch { /* already gone */ }
   }
+})
+
+process.stdout.write('\ntype-only cycle split (0.6.0 O1):\n')
+// Two planted cycle pairs on top of the pristine fixture: tycle-a <-> tycle-b closes only through an `import type`
+// back-edge (full SCC, no runtime SCC — benign); vcycle-c <-> vcycle-d closes on value edges (a real runtime cycle).
+// The fixture's own loop-a/loop-b value pair must appear in BOTH lists — the split must never hide a real cycle.
+const toTree = mkTree('typeonly', {
+  'src/tycle-a.ts': "import type { TB } from './tycle-b'\nexport type TA = { b: TB }\nexport const tav = 1\n",
+  'src/tycle-b.ts': "import { tav } from './tycle-a'\nexport type TB = { n: number }\nexport const tbv = tav\n",
+  'src/vcycle-c.ts': "import { dv } from './vcycle-d'\nexport const cv: number = dv\n",
+  'src/vcycle-d.ts': "import { cv } from './vcycle-c'\nexport const dv: number = 1\nexport const useC = (): number => cv\n",
+})
+buildTree(toTree)
+const toGraph = readGraph(path.join(toTree, '.webway'))
+const sortCycles = (cs: string[][]): string[][] => cs.map((c) => [...c].sort()).sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1))
+
+check('O1 meta: cycles holds all three SCCs, runtimeCycles exactly the two value SCCs', () => {
+  eq(sortCycles(toGraph.meta.cycles as string[][]), sortCycles([['src/loop-a.ts', 'src/loop-b.ts'], ['src/tycle-a.ts', 'src/tycle-b.ts'], ['src/vcycle-c.ts', 'src/vcycle-d.ts']]), 'full-graph SCCs')
+  eq(sortCycles(toGraph.meta.runtimeCycles as string[][]), sortCycles([['src/loop-a.ts', 'src/loop-b.ts'], ['src/vcycle-c.ts', 'src/vcycle-d.ts']]), 'runtime SCCs (type-only pair dissolved)')
+})
+check('O1 cycles verb: json splits { runtime, typeOnlyClosed }; text names both tiers', () => {
+  const r = runQuery(['cycles', '--json'], new GraphSession(toTree))
+  eq(r.exit, 0, 'cycles exits 0')
+  const a = JSON.parse(r.stdout).answer as { runtime: string[][]; typeOnlyClosed: string[][] }
+  eq(a.runtime.length, 2, 'two runtime cycles')
+  eq(sortCycles(a.typeOnlyClosed), sortCycles([['src/tycle-a.ts', 'src/tycle-b.ts']]), 'the type-closed pair is the one benign cycle')
+  const t = runQuery(['cycles'], new GraphSession(toTree))
+  ok(t.stdout.includes('DEPENDENCY CYCLES — runtime (value edges): 2'), 'text headline is the runtime count, got: ' + t.stdout)
+  ok(t.stdout.includes('TYPE-ONLY CLOSED (compile-time only, no runtime hazard): 1'), 'text names the benign tier')
+})
+check('O1 stats: cycles = runtime count, typeOnlyClosedCycles surfaced', () => {
+  const a = JSON.parse(runQuery(['stats', '--json'], new GraphSession(toTree)).stdout).answer as { cycles: number; typeOnlyClosedCycles: number }
+  eq(a.cycles, 2, 'stats cycles = runtime')
+  eq(a.typeOnlyClosedCycles, 1, 'stats typeOnlyClosedCycles')
+})
+check('O1 ratchet gates on runtime cycles; self-diff passes with the split visible', () => {
+  const basePath = path.join(WORK, 'o1-base.json')
+  fs.writeFileSync(basePath, JSON.stringify(toGraph))
+  const r = runQuery(['diff', basePath, '--json'], new GraphSession(toTree))
+  eq(r.exit, 0, 'self-diff exits 0')
+  const a = JSON.parse(r.stdout).answer as { ratchet: { pass: boolean; cycles: { old: number; new: number }; cyclesTypeOnlyClosed: { old: number; new: number }; baselineUnsplit: boolean } }
+  ok(a.ratchet.pass, 'self-diff ratchet passes')
+  eq(a.ratchet.cycles, { old: 2, new: 2 }, 'ratchet compares RUNTIME counts')
+  eq(a.ratchet.cyclesTypeOnlyClosed, { old: 1, new: 1 }, 'benign counts surfaced separately')
+  eq(a.ratchet.baselineUnsplit, false, 'a split baseline is recognized')
+})
+check('O1 unsplit baseline gates LIKE-FOR-LIKE (full vs full) and says so', () => {
+  const oldStyle = JSON.parse(JSON.stringify(toGraph)) as { meta: Record<string, unknown> }
+  delete oldStyle.meta.runtimeCycles
+  const basePath = path.join(WORK, 'o1-base-unsplit.json')
+  fs.writeFileSync(basePath, JSON.stringify(oldStyle))
+  const rj = runQuery(['diff', basePath, '--json'], new GraphSession(toTree))
+  const a = JSON.parse(rj.stdout).answer as { ratchet: { pass: boolean; cycles: { old: number; new: number }; baselineUnsplit: boolean } }
+  eq(a.ratchet.baselineUnsplit, true, 'unsplit baseline flagged')
+  eq(a.ratchet.cycles, { old: 3, new: 3 }, 'gated full-vs-full: pre-split semantics for the transition diff')
+  ok(a.ratchet.pass, 'an unchanged tree never regresses across the upgrade')
+  const rt = runQuery(['diff', basePath], new GraphSession(toTree))
+  ok(rt.stdout.includes('gated full-vs-full'), 'text names the like-for-like gate, got: ' + rt.stdout)
+})
+check('O1 merge topology: type-only bridges merging value cycles must not false-block the upgrade diff', () => {
+  // Fleet-found defect: full SCC {a,b,c,d} = 1 entry, runtime = 2 ({a,b},{c,d}) — the naive runtime-vs-full
+  // fallback read 1 -> 2 as a regression and exited 4 on an UNCHANGED tree. Like-for-like gates 1 -> 1.
+  const brTree = mkTree('bridged', {
+    'src/ba.ts': "import { bbv } from './bb'\nexport const bav: number = bbv\n",
+    'src/bb.ts': "import { bav } from './ba'\nimport type { TC } from './bc'\nexport const bbv: number = 1\nexport type TB = { c: TC }\nexport const useA = (): number => bav\n",
+    'src/bc.ts': "import { bdv } from './bd'\nexport const bcv: number = bdv\nexport type TC = { n: number }\n",
+    'src/bd.ts': "import { bcv } from './bd-helper'\nimport type { TB } from './bb'\nexport const bdv: number = 1\nexport type TD = { b: TB }\nexport const useC = (): number => bcv\n",
+    'src/bd-helper.ts': "import { bcv as inner } from './bc'\nexport const bcv: number = inner\n",
+  })
+  buildTree(brTree)
+  const brGraph = readGraph(path.join(brTree, '.webway'))
+  const unsplit = JSON.parse(JSON.stringify(brGraph)) as { meta: Record<string, unknown> }
+  delete unsplit.meta.runtimeCycles
+  const basePath = path.join(WORK, 'o1-bridged-base.json')
+  fs.writeFileSync(basePath, JSON.stringify(unsplit))
+  const r = runQuery(['diff', basePath, '--ratchet', '--json'], new GraphSession(brTree))
+  eq(r.exit, 0, 'an unchanged tree must never exit 4 across the 0.5.0 -> 0.6.0 baseline transition, stderr: ' + r.stderr)
+  const a = JSON.parse(r.stdout).answer as { ratchet: { pass: boolean; cycles: { old: number; new: number } } }
+  ok(a.ratchet.pass, 'like-for-like passes')
+  eq(a.ratchet.cycles.old, a.ratchet.cycles.new, 'full-vs-full counts are equal on an unchanged tree')
+})
+check('O1 malformed runtimeCycles in a baseline degrades to the unsplit gate, never a TypeError', () => {
+  const junk = JSON.parse(JSON.stringify(toGraph)) as { meta: Record<string, unknown> }
+  junk.meta.runtimeCycles = 'hello'
+  const basePath = path.join(WORK, 'o1-junk-base.json')
+  fs.writeFileSync(basePath, JSON.stringify(junk))
+  const r = runQuery(['diff', basePath, '--json'], new GraphSession(toTree))
+  eq(r.exit, 0, 'no crash on junk, stderr: ' + r.stderr)
+  const a = JSON.parse(r.stdout).answer as { ratchet: { pass: boolean; baselineUnsplit: boolean } }
+  eq(a.ratchet.baselineUnsplit, true, 'junk reads as unsplit')
+  ok(a.ratchet.pass, 'and gates like-for-like')
+})
+check('O1 warm == cold with runtimeCycles in the graph (byte-identity survives the second SCC pass)', () => {
+  warmVsCold(toTree, 'o1-typeonly')
+})
+
+process.stdout.write('\nrank verb (0.6.0 O2):\n')
+// A real two-commit git repo over a fixture copy. Build happens at the BASE commit, then core.ts changes and a
+// brand-new file arrives in the second commit: rank --since must rank the in-graph change and surface the unseen
+// file as NOT IN GRAPH — never silently drop it. The bad-ref row proves the lifted changedSet kept impact's taxonomy.
+const rkTree = mkTree('rank')
+const rkGitEnv = { ...process.env, GIT_AUTHOR_NAME: 'webway', GIT_AUTHOR_EMAIL: 'webway@example.com', GIT_COMMITTER_NAME: 'webway', GIT_COMMITTER_EMAIL: 'webway@example.com' }
+const rkGit = (args: string[]): void => { execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: rkTree, stdio: 'pipe', env: rkGitEnv }) }
+rkGit(['init', '-b', 'main'])
+rkGit(['add', '-A'])
+rkGit(['commit', '-m', 'base'])
+buildTree(rkTree) // graph pinned at the base commit
+fs.appendFileSync(path.join(rkTree, 'src/core.ts'), '\nexport const rankProbe = 1\n')
+fs.writeFileSync(path.join(rkTree, 'src/rank-fresh.ts'), 'export const freshRank = 1\n')
+rkGit(['add', '-A'])
+rkGit(['commit', '-m', 'probe'])
+
+check('O2 rank --since: the in-graph change ranked with node-equal importance; the unseen file surfaced', () => {
+  const r = runQuery(['rank', '--since', 'HEAD~1', '--json'], new GraphSession(rkTree))
+  eq(r.exit, 0, 'rank exits 0, stderr: ' + r.stderr)
+  const a = JSON.parse(r.stdout).answer as { mode: string; ranked: Array<{ id: string; importance: number; tested: boolean }>; notInGraph: string[] }
+  eq(a.mode, 'since HEAD~1', 'mode names the ref')
+  eq(a.ranked.map((x) => x.id), ['src/core.ts'], 'the in-graph changed file is ranked')
+  const rkIx = core.indexGraph(readGraph(path.join(rkTree, '.webway')))
+  eq(a.ranked[0]!.importance, core.importance(rkIx, 'src/core.ts'), 'rank importance equals importance()')
+  eq(a.ranked[0]!.tested, true, 'core.ts is file-tested in the fixture')
+  eq(a.notInGraph, ['src/rank-fresh.ts'], 'the post-build file lands in notInGraph, not dropped')
+})
+check('context --since reuses the complete diff scope and keeps unseen files explicit', () => {
+  const r = runQuery(['context', '--since', 'HEAD~1', '--budget-bytes', '100000', '--json'], new GraphSession(rkTree))
+  eq(r.exit, 0, 'context since exits 0, stderr: ' + r.stderr)
+  const a = JSON.parse(r.stdout).answer
+  eq(a.scope.mode, 'since HEAD~1', 'mode names the ref')
+  ok(a.scope.seeds.some((seed: { id: string }) => seed.id === 'src/core.ts'), 'known changed file is a seed')
+  eq(a.scope.unknown, ['src/rank-fresh.ts'], 'new file is explicit instead of silently dropped')
+})
+check('context --since verifies option-shaped refs before git diff', () => {
+  const r = runQuery(['context', '--since', '-R', '--budget-bytes', '100000'], new GraphSession(rkTree))
+  eq(r.exit, 1, 'option-shaped unknown ref exits 1 instead of becoming a git option')
+  ok(r.stderr.includes('unknown git ref: -R'), 'error names the untrusted ref')
+})
+check('O2 rank text face: headline, tested column, NOT IN GRAPH row, discipline line', () => {
+  const r = runQuery(['rank', '--since', 'HEAD~1'], new GraphSession(rkTree))
+  ok(r.stdout.includes('RANK (since HEAD~1): 1 changed source files in graph'), 'headline, got: ' + r.stdout)
+  ok(r.stdout.includes('tested') && r.stdout.includes('src/core.ts'), 'row carries tested + id')
+  ok(r.stdout.includes('NOT IN GRAPH') && r.stdout.includes('src/rank-fresh.ts'), 'not-in-graph surfaced')
+  ok(r.stdout.includes('Deep-read high-importance UNTESTED first'), 'the reading-order hint rides the output')
+})
+check('O2 machine face: empty change set still emits the json envelope (rank + impact), never bare text', () => {
+  // vs HEAD the rkTree is clean (both edits are committed): the empty path must stay machine-parseable —
+  // review JSON.parses it and MCP wraps it expecting the envelope.
+  const r = JSON.parse(runQuery(['rank', '--since', 'HEAD', '--json'], new GraphSession(rkTree)).stdout) as { answer: { mode: string; ranked: unknown[]; notInGraph: unknown[] } }
+  eq(r.answer.ranked, [], 'rank empty envelope')
+  eq(r.answer.mode, 'since HEAD', 'rank empty mode')
+  const i = JSON.parse(runQuery(['impact', '--since', 'HEAD', '--json'], new GraphSession(rkTree)).stdout) as { answer: { seeds: unknown[]; affected: unknown[]; tests: unknown[] } }
+  eq(i.answer.seeds, [], 'impact empty envelope')
+})
+check('O2 rank --since <bad-ref> keeps the impact error taxonomy (unknown ref, exit 1)', () => {
+  const r = runQuery(['rank', '--since', 'definitely-not-a-ref'], new GraphSession(rkTree))
+  eq(r.exit, 1, 'exit 1')
+  ok(r.stderr.includes('unknown git ref: definitely-not-a-ref'), 'stderr names the ref, got: ' + r.stderr)
+})
+
+process.stdout.write('\ndead --preset next (0.6.0 O3):\n')
+// A Next-shaped tree: App Router convention files, a pages/ file, root middleware — plus lib/app/helper.ts, the
+// guard that only FIRST-SEGMENT app/ dirs are convention (a helper under lib/app must stay a candidate). The
+// package.json is overwritten with no entrypoint fields, mirroring the field repo where dead over-claimed 37/51.
+const nxTree = mkTree('nextpreset', {
+  'tsconfig.json': JSON.stringify({ compilerOptions: { module: 'esnext', moduleResolution: 'bundler', target: 'es2020', strict: false, noEmit: true, skipLibCheck: true }, include: ['src/**/*.ts', 'test/**/*.ts', 'app/**/*.ts', 'pages/**/*.ts', 'lib/**/*.ts', '*.ts'] }),
+  'package.json': JSON.stringify({ name: 'next-fixture', private: true }),
+  'app/x/route.ts': 'export const GET = (): number => 1\n',
+  'app/x/page.ts': "export const dynamic = 'force-static'\nexport const revalidate = 60\n",
+  'pages/old.ts': 'export const getStaticProps = (): number => 1\n',
+  'middleware.ts': 'export const middleware = (): number => 1\n',
+  'lib/app/helper.ts': 'export const trulyDead = (): number => 1\n',
+})
+buildTree(nxTree)
+type DeadAnswer = { candidates: Array<{ id: string }>; presetExcluded: string[]; preset: string | null; caveats: string[] }
+const deadIds = (a: DeadAnswer): string[] => a.candidates.map((c) => c.id)
+
+check('O3 without preset: convention exports are honest candidates (the baseline over-claim)', () => {
+  const a = JSON.parse(runQuery(['dead', '--json'], new GraphSession(nxTree)).stdout).answer as DeadAnswer
+  for (const id of ['app/x/route.ts#GET', 'app/x/page.ts#dynamic', 'pages/old.ts#getStaticProps', 'middleware.ts#middleware', 'lib/app/helper.ts#trulyDead']) ok(deadIds(a).includes(id), 'baseline candidate missing: ' + id)
+  eq(a.preset, null, 'no preset active')
+  eq(a.presetExcluded, [], 'nothing preset-excluded')
+})
+check('O3 --preset next: convention files excluded, lib/app guard survives, caveat present', () => {
+  const r = runQuery(['dead', '--preset', 'next', '--json'], new GraphSession(nxTree))
+  eq(r.exit, 0, 'exit 0, stderr: ' + r.stderr)
+  const a = JSON.parse(r.stdout).answer as DeadAnswer
+  // EXACT set, not inclusion: an over-excluding preset (eating non-convention ids) must fail here.
+  eq([...a.presetExcluded].sort(), ['app/x/page.ts#dynamic', 'app/x/page.ts#revalidate', 'app/x/route.ts#GET', 'middleware.ts#middleware', 'pages/old.ts#getStaticProps'], 'the preset excludes EXACTLY the convention exports')
+  ok(deadIds(a).includes('lib/app/helper.ts#trulyDead'), 'lib/app/helper.ts stays a candidate — non-first-segment app/ is not convention')
+  ok(!deadIds(a).includes('app/x/route.ts#GET'), 'excluded ids leave the candidate list')
+  eq(a.preset, 'next', 'preset echoed')
+  ok(a.caveats.some((c) => c.includes('genuinely dead helper inside one is not reported')), 'the wholesale-exclusion caveat rides along')
+})
+check('O3 text face names the convention bucket', () => {
+  const r = runQuery(['dead', '--preset', 'next'], new GraphSession(nxTree))
+  ok(r.stdout.includes('framework convention (next)'), 'EXCLUDED line names the preset bucket, got: ' + r.stdout)
+  ok(r.stdout.includes('app/x/route.ts#GET (framework convention)'), 'excluded ids listed with the label')
+})
+check('O3 flag errors: missing value and unknown preset both exit 1 with guidance', () => {
+  const miss = runQuery(['dead', '--preset'], new GraphSession(nxTree))
+  eq(miss.exit, 1, 'missing value exits 1')
+  ok(miss.stderr.includes('needs a preset name (available: next)'), 'names the available preset, got: ' + miss.stderr)
+  const bogus = runQuery(['dead', '--preset', 'bogus'], new GraphSession(nxTree))
+  eq(bogus.exit, 1, 'unknown preset exits 1')
+  ok(bogus.stderr.includes('unknown preset: bogus (available: next)'), 'names the bad preset, got: ' + bogus.stderr)
+})
+
+process.stdout.write('\nreview evidence bundle (0.6.0 O5):\n')
+// review composes rank/diff/dead/untested through runQuery and writes the artifact pairs — run through the real
+// CLI entry (spawn) so the query.ts dispatch line is exercised too. rkTree already carries the two-commit
+// history; the env probe is appended post-build (the scan reads CURRENT tree bytes of changed files).
+fs.appendFileSync(path.join(rkTree, 'src/core.ts'), '\nexport const probeEnv = process.env.WEBWAY_TEST_PROBE\n')
+const rvBase = path.join(WORK, 'o5-base.json')
+fs.copyFileSync(path.join(rkTree, '.webway', 'webway.json'), rvBase)
+const rvOut = path.join(WORK, 'o5-evidence')
+
+check('O5 review writes the full bundle: 11 artifacts, verdict + discipline in INDEX, env probe inventoried', () => {
+  const r = spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'review', '--base', rvBase, '--since', 'HEAD~1', '--out', rvOut], { cwd: rkTree, encoding: 'utf8' })
+  eq(r.status, 0, 'review exits 0, stderr: ' + r.stderr)
+  for (const f of ['rank.json', 'rank.md', 'ratchet.json', 'ratchet.md', 'dead.json', 'dead.md', 'untested-changed.json', 'untested-changed.md', 'env-reads.json', 'env-reads.md', 'INDEX.md']) ok(fs.existsSync(path.join(rvOut, f)), 'missing artifact: ' + f)
+  const index = fs.readFileSync(path.join(rvOut, 'INDEX.md'), 'utf8')
+  ok(index.includes('Tool discipline'), 'INDEX carries the measured usage rules')
+  ok(index.includes('RATCHET PASS'), 'INDEX pins the verdict VALUE (a self-baseline must pass), got: ' + index.split('\n')[3])
+  const rankJson = JSON.parse(fs.readFileSync(path.join(rvOut, 'rank.json'), 'utf8')) as { answer: { ranked: Array<{ id: string }> } }
+  ok(rankJson.answer.ranked.some((x) => x.id === 'src/core.ts'), 'rank artifact carries the changed file')
+  const env = JSON.parse(fs.readFileSync(path.join(rvOut, 'env-reads.json'), 'utf8')) as { answer: Array<{ name: string; files: string[] }> }
+  ok(env.answer.some((e) => e.name === 'WEBWAY_TEST_PROBE' && e.files.includes('src/core.ts')), 'the planted env read is inventoried, got: ' + JSON.stringify(env.answer))
+  const uc = JSON.parse(fs.readFileSync(path.join(rvOut, 'untested-changed.json'), 'utf8')) as { answer: { none: string[]; fileOnlyImport: string[] } }
+  for (const id of [...uc.answer.none, ...uc.answer.fileOnlyImport]) ok(id.startsWith('src/core.ts') || id.startsWith('src/rank-fresh.ts'), 'untested×changed stays inside the changed set, leaked: ' + id)
+})
+check('O5 review without required flags exits 1 with usage', () => {
+  const r = spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'review', '--since', 'HEAD~1'], { cwd: rkTree, encoding: 'utf8' })
+  eq(r.status, 1, 'exit 1, got ' + r.status)
+  ok(r.stderr.includes('review needs --base'), 'usage line, got: ' + r.stderr)
+})
+check('O5 review treats missing cycle metadata as unknown instead of crashing or inventing zero', () => {
+  const base = JSON.parse(fs.readFileSync(rvBase, 'utf8')) as { meta: Record<string, unknown> }
+  delete base.meta.cycles
+  delete base.meta.runtimeCycles
+  const noCycles = path.join(WORK, 'o5-base-no-cycles.json')
+  fs.writeFileSync(noCycles, JSON.stringify(base))
+  const out = path.join(WORK, 'o5-evidence-no-cycles')
+  const r = spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'review', '--base', noCycles, '--since', 'HEAD~1', '--out', out], { cwd: rkTree, encoding: 'utf8' })
+  eq(r.status, 0, 'review exits 0 when the cycle ratchet arm is unknowable, stderr: ' + r.stderr)
+  const index = fs.readFileSync(path.join(out, 'INDEX.md'), 'utf8')
+  ok(index.includes('cycles skipped/unknown'), 'INDEX preserves unknown cycle knowledge, got: ' + index.split('\n')[3])
+  const ratchet = JSON.parse(fs.readFileSync(path.join(out, 'ratchet.json'), 'utf8')) as { answer: { ratchet: { cycles: unknown; cyclesTypeOnlyClosed: unknown } } }
+  eq(ratchet.answer.ratchet.cycles, null, 'runtime cycle delta stays null')
+  eq(ratchet.answer.ratchet.cyclesTypeOnlyClosed, null, 'type-only cycle delta stays null')
+})
+process.stdout.write('\nforeign-extractor contract (language track):\n')
+// The conformance-kit seed: a hand-authored graph over a fake PYTHON tree — no tsconfig anywhere — proving the
+// reader stack is language-agnostic end to end: root resolution finds the graph, validate accepts it, the verbs
+// answer over it, manifest LAGS stays live byte-based, and the schema check still refuses like a gate should.
+const pyTree = path.join(WORK, 'py-foreign')
+fs.mkdirSync(path.join(pyTree, 'pkg'), { recursive: true })
+fs.mkdirSync(path.join(pyTree, 'tests'), { recursive: true })
+fs.mkdirSync(path.join(pyTree, '.webway'), { recursive: true })
+fs.writeFileSync(path.join(pyTree, 'pkg/util.py'), 'def helper():\n    return 1\n')
+fs.writeFileSync(path.join(pyTree, 'pkg/app.py'), 'from . import util\n\ndef main():\n    return util.helper()\n')
+fs.writeFileSync(path.join(pyTree, 'tests/test_app.py'), 'from pkg import app\n\ndef test_main():\n    assert app.main() == 1\n')
+const pyNode = (id: string, kind: string, extra: Record<string, unknown>): Record<string, unknown> => {
+  const hash = id.lastIndexOf('#')
+  const file = hash >= 0 ? id.slice(0, hash) : id
+  const name = hash >= 0 ? id.slice(hash + 1) : id.slice(id.lastIndexOf('/') + 1)
+  const dir = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : ''
+  return { id, kind, name, file, dir, module: dir, line: 1, exported: false, isTest: false, tested: false, testedHow: 'none', ...extra }
+}
+const pyGraph = {
+  meta: {
+    root: pyTree,
+    schemaVersion: 7,
+    builtAt: '2026-07-06T00:00:00.000Z',
+    note: 'hand-authored conformance fixture: imports + file tests exact, calls inferred (SPEC.md seed)',
+    extractor: { name: 'hand-python', version: '0.0.1', sourceExts: ['.py'] },
+    manifest: buildManifest(pyTree, ['pkg/app.py', 'pkg/util.py', 'tests/test_app.py']),
+    cycles: [],
+    runtimeCycles: [],
+  },
+  nodes: [
+    pyNode('pkg/app.py', 'file', { tested: true, testedHow: 'file' }),
+    pyNode('pkg/app.py#main', 'function', { line: 3, exported: true, tested: true, testedHow: 'file' }),
+    pyNode('pkg/util.py', 'file', {}),
+    pyNode('pkg/util.py#helper', 'function', { exported: true }),
+    pyNode('tests/test_app.py', 'test', { isTest: true }),
+  ],
+  edges: [
+    { from: 'pkg/app.py', to: 'pkg/util.py', kind: 'imports', confidence: 'exact' },
+    { from: 'pkg/app.py#main', to: 'pkg/util.py#helper', kind: 'calls', confidence: 'inferred' },
+    { from: 'tests/test_app.py', to: 'pkg/app.py', kind: 'tests', confidence: 'exact' },
+  ],
+  adjacency: {
+    'pkg/app.py': { dependsOn: ['pkg/util.py'], dependedOnBy: ['tests/test_app.py'] },
+    'pkg/app.py#main': { dependsOn: ['pkg/util.py#helper'], dependedOnBy: [] },
+    'pkg/util.py': { dependsOn: [], dependedOnBy: ['pkg/app.py'] },
+    'pkg/util.py#helper': { dependsOn: [], dependedOnBy: ['pkg/app.py#main'] },
+    'tests/test_app.py': { dependsOn: ['pkg/app.py'], dependedOnBy: [] },
+  },
+}
+const pyGraphPath = path.join(pyTree, '.webway', 'webway.json')
+fs.writeFileSync(pyGraphPath, JSON.stringify(pyGraph))
+const pyCli = (args: string[], cwd: string) => spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), ...args], { cwd, encoding: 'utf8' })
+
+check('F1 validate accepts the hand-authored foreign graph (standalone, run from a neutral dir)', () => {
+  const r = pyCli(['validate', pyGraphPath, '--json'], WORK) // WORK has no tsconfig and no graph — validate needs neither
+  eq(r.status, 0, 'exit 0, stderr: ' + r.stderr)
+  const a = JSON.parse(r.stdout).answer as { ok: boolean; errors: string[]; warns: string[] }
+  eq(a.errors, [], 'zero conformance errors')
+  ok(a.ok, 'CONFORMING')
+})
+check('F2 the verbs answer over a Python graph from inside a tsconfig-less tree', () => {
+  const s = pyCli(['stats', '--json'], pyTree)
+  eq(s.status, 0, 'stats exits 0, stderr: ' + s.stderr)
+  ok(s.stderr.includes('# webway fresh') && s.stderr.includes('extractor-owned: hand-python@0.0.1'), 'banner names the producer, got: ' + s.stderr)
+  eq(JSON.parse(s.stdout).answer.schemaVersion, 7, 'stats reads the graph')
+  const b = pyCli(['blast', 'helper', '--json'], pyTree)
+  const blastAns = JSON.parse(b.stdout).answer as { direct: Array<{ id: string; confidence?: string }>; directCount: number }
+  eq(blastAns.direct.map((d) => d.id), ['pkg/app.py#main'], 'blast walks the python calls edge')
+  const u = pyCli(['untested', '--json'], pyTree)
+  const uAns = JSON.parse(u.stdout).answer as { none: string[]; fileOnlyImport: string[] }
+  eq(uAns.none, ['pkg/util.py#helper'], 'untested none-tier over python nodes')
+  eq(uAns.fileOnlyImport, ['pkg/app.py#main'], 'file-incidental tier over python nodes')
+})
+check('F3 manifest LAGS stays live for a foreign graph (byte-based, language-agnostic)', () => {
+  fs.appendFileSync(path.join(pyTree, 'pkg/util.py'), '\n# drift\n')
+  const r = pyCli(['stats'], pyTree)
+  eq(r.status, 0, 'LAGS warns, never refuses (continuity is the producer’s)')
+  ok(r.stderr.includes('LAGS') && r.stderr.includes('pkg/util.py'), 'LAGS names the drifted file, got: ' + r.stderr)
+  ok(r.stderr.includes('re-run the producing extractor (hand-python@0.0.1)'), 'refresh advice points at the producer, got: ' + r.stderr)
+})
+check('F4 a foreign graph on the wrong contract version is refused (exit 3)', () => {
+  const old = JSON.parse(fs.readFileSync(pyGraphPath, 'utf8')) as { meta: Record<string, unknown> }
+  old.meta.schemaVersion = 6
+  const p6 = path.join(pyTree, '.webway', 'webway-v6.json')
+  fs.writeFileSync(p6, JSON.stringify(old)) // separate file: swap in, assert, swap back
+  const orig = fs.readFileSync(pyGraphPath, 'utf8')
+  fs.writeFileSync(pyGraphPath, JSON.stringify(old))
+  const r = pyCli(['blast', 'helper'], pyTree)
+  eq(r.status, 3, 'refused')
+  ok(r.stderr.includes('graph schema v6') && r.stderr.includes('extractor-owned graph: hand-python@0.0.1'), 'refusal names version + producer, got: ' + r.stderr)
+  fs.writeFileSync(pyGraphPath, orig)
+})
+check('F5 validate catches lying graphs: ghost edge, tested lie, duplicate id — and only warns on unsorted', () => {
+  const base = JSON.parse(fs.readFileSync(pyGraphPath, 'utf8')) as { nodes: Array<Record<string, unknown>>; edges: Array<Record<string, unknown>> }
+  const tamper = (mut: (g: typeof base) => void): { status: number; errors: string[]; ok: boolean } => {
+    const c = JSON.parse(JSON.stringify(base)) as typeof base
+    mut(c)
+    const p = path.join(WORK, 'py-tampered.json')
+    fs.writeFileSync(p, JSON.stringify(c))
+    const r = pyCli(['validate', p, '--json'], WORK)
+    const a = JSON.parse(r.stdout).answer as { ok: boolean; errors: string[] }
+    return { status: r.status ?? -1, errors: a.errors, ok: a.ok }
+  }
+  const ghost = tamper((c) => { c.edges.push({ from: 'pkg/app.py', to: 'pkg/ghost.py', kind: 'imports', confidence: 'exact' }) })
+  eq(ghost.status, 1, 'ghost endpoint is an ERROR')
+  ok(ghost.errors.some((e) => e.includes('do not exist')), 'names the referential break')
+  const lie = tamper((c) => { c.nodes[3]!.tested = true }) // helper: tested=true but testedHow none
+  eq(lie.status, 1, 'tested/testedHow incoherence is an ERROR')
+  ok(lie.errors.some((e) => e.includes('lies about testing')), 'names the lie')
+  const dup = tamper((c) => { c.nodes.push({ ...c.nodes[0]! }) })
+  eq(dup.status, 1, 'duplicate id is an ERROR')
+  const unsorted = tamper((c) => { c.edges.reverse() })
+  eq(unsorted.status, 0, 'non-canonical order is a WARN, not an error (adjacency consistency is order-independent)')
+  ok(unsorted.ok, 'still CONFORMING when merely unsorted')
+})
+check('F5b portable SHA manifests remain fresh, detect drift, and validate alongside optimized stamps', () => {
+  const graphOrig = fs.readFileSync(pyGraphPath, 'utf8')
+  const appPath = path.join(pyTree, 'pkg/app.py')
+  const appOrig = fs.readFileSync(appPath, 'utf8')
+  try {
+    const g = JSON.parse(graphOrig) as { meta: Record<string, unknown> }
+    const stamped = buildManifest(pyTree, ['pkg/app.py', 'pkg/util.py', 'tests/test_app.py'])
+    g.meta.manifest = Object.fromEntries(Object.entries(stamped).map(([id, entry]) => [id, typeof entry === 'string' ? entry : entry.sha]))
+    fs.writeFileSync(pyGraphPath, JSON.stringify(g))
+    const valid = pyCli(['validate', pyGraphPath, '--json'], WORK)
+    eq(valid.status, 0, 'portable manifest validates, stdout: ' + valid.stdout)
+    const fresh = pyCli(['stats'], pyTree)
+    ok(fresh.stderr.includes('# webway fresh'), 'portable hashes can prove the current bytes fresh, got: ' + fresh.stderr)
+    fs.appendFileSync(appPath, '\n# portable-drift\n')
+    const lag = pyCli(['stats'], pyTree)
+    ok(lag.stderr.includes('LAGS') && lag.stderr.includes('pkg/app.py'), 'portable hash detects byte drift, got: ' + lag.stderr)
+  } finally {
+    fs.writeFileSync(appPath, appOrig)
+    fs.writeFileSync(pyGraphPath, graphOrig)
+  }
+})
+check('F5c validate rejects malformed manifests and every adjacency divergence consumers would trust', () => {
+  const base = JSON.parse(fs.readFileSync(pyGraphPath, 'utf8')) as {
+    meta: { manifest: Record<string, unknown> }
+    adjacency: Record<string, { dependsOn: unknown; dependedOnBy: unknown }>
+  }
+  const validateTamper = (name: string, mutate: (g: typeof base) => void): string[] => {
+    const g = JSON.parse(JSON.stringify(base)) as typeof base
+    mutate(g)
+    const p = path.join(WORK, 'f5c-' + name + '.json')
+    fs.writeFileSync(p, JSON.stringify(g))
+    const r = pyCli(['validate', p, '--json'], WORK)
+    eq(r.status, 1, name + ' must be rejected')
+    return (JSON.parse(r.stdout).answer as { errors: string[] }).errors
+  }
+
+  const malformed = validateTamper('manifest', (g) => { g.meta.manifest['pkg/app.py'] = 'ABC' })
+  ok(malformed.some((e) => e.includes('manifest') && e.includes('malformed')), 'malformed/uppercase SHA is named')
+
+  const phantom = validateTamper('phantom', (g) => {
+    ;(g.adjacency['pkg/app.py']!.dependsOn as string[]).push('tests/test_app.py')
+  })
+  ok(phantom.some((e) => e.includes('phantom adjacency')), 'extra existing-node relation is rejected')
+
+  const nonNode = validateTamper('non-node', (g) => {
+    ;(g.adjacency['pkg/app.py']!.dependsOn as string[]).push('pkg/ghost.py')
+  })
+  ok(nonNode.some((e) => e.includes('target') && e.includes('not node ids')), 'non-node adjacency value is rejected')
+
+  const missing = validateTamper('missing', (g) => {
+    g.adjacency['pkg/app.py']!.dependedOnBy = []
+  })
+  ok(missing.some((e) => e.includes('missing from adjacency')), 'missing reverse relation is rejected')
+
+  const duplicate = validateTamper('duplicate', (g) => {
+    ;(g.adjacency['pkg/app.py']!.dependsOn as string[]).push('pkg/util.py')
+  })
+  ok(duplicate.some((e) => e.includes('duplicate adjacency')), 'duplicate adjacency value is rejected')
+
+  const malformedArray = validateTamper('array', (g) => {
+    g.adjacency['pkg/app.py']!.dependsOn = 'pkg/util.py'
+  })
+  ok(malformedArray.some((e) => e.includes('array') && e.includes('malformed')), 'non-array direction is rejected')
+})
+check('F6 no manifest -> continuity UNKNOWN, never fresh (the gate must not claim what it cannot know)', () => {
+  const g = JSON.parse(fs.readFileSync(pyGraphPath, 'utf8')) as { meta: Record<string, unknown> }
+  const orig = fs.readFileSync(pyGraphPath, 'utf8')
+  delete g.meta.manifest
+  fs.writeFileSync(pyGraphPath, JSON.stringify(g))
+  const r = pyCli(['stats', '--json'], pyTree)
+  eq(r.status, 0, 'verbs still answer (exit 0), stderr: ' + r.stderr)
+  ok(r.stderr.includes('# webway UNKNOWN') && r.stderr.includes('no manifest'), 'UNKNOWN banner names the gap, got: ' + r.stderr)
+  ok(!r.stderr.includes('# webway fresh'), 'and it is never called fresh')
+  const fr = JSON.parse(r.stdout).freshness as { fresh: boolean; continuity: string }
+  eq(fr.fresh, false, 'the machine envelope carries fresh:false')
+  eq(fr.continuity, 'unknown', 'the envelope names the continuity mode')
+  fs.writeFileSync(pyGraphPath, orig)
+})
+check('F6b an unidentified graph (no key, no extractor) is refused fail-closed with SPEC guidance', () => {
+  const g = JSON.parse(fs.readFileSync(pyGraphPath, 'utf8')) as { meta: Record<string, unknown> }
+  const orig = fs.readFileSync(pyGraphPath, 'utf8')
+  delete g.meta.extractor
+  fs.writeFileSync(pyGraphPath, JSON.stringify(g))
+  const r = pyCli(['blast', 'helper'], pyTree)
+  eq(r.status, 3, 'refused (native path would have printed a misleading webway-build hint)')
+  ok(r.stderr.includes("neither webway's continuity key nor a meta.extractor identity"), 'names the missing identity, got: ' + r.stderr)
+  ok(r.stderr.includes('SPEC.md'), 'points at the contract')
+  fs.writeFileSync(pyGraphPath, orig)
+})
+check('F7 cycles ABSENT reads as unknown, not none (absence of data is not absence of cycles)', () => {
+  const g = JSON.parse(fs.readFileSync(pyGraphPath, 'utf8')) as { meta: Record<string, unknown> }
+  const orig = fs.readFileSync(pyGraphPath, 'utf8')
+  delete g.meta.cycles
+  delete g.meta.runtimeCycles
+  fs.writeFileSync(pyGraphPath, JSON.stringify(g))
+  const t = pyCli(['cycles'], pyTree)
+  ok(t.stdout.includes('DEPENDENCY CYCLES: unknown (this producer did not compute SCCs)'), 'text says unknown, got: ' + t.stdout)
+  const j = JSON.parse(pyCli(['cycles', '--json'], pyTree).stdout).answer as { unknown?: boolean }
+  eq(j.unknown, true, 'json flags unknown')
+  const s = JSON.parse(pyCli(['stats', '--json'], pyTree).stdout).answer as { cycles: unknown }
+  eq(s.cycles, 'unknown', 'stats says unknown')
+  fs.writeFileSync(pyGraphPath, orig)
+})
+check('F9 rulesFiles: config drift escalates LAGS to the exit-3 refusal, through the same byte machinery', () => {
+  const orig = fs.readFileSync(pyGraphPath, 'utf8')
+  fs.writeFileSync(path.join(pyTree, 'pyproject.toml'), '[tool.hand-python]\nversion = 1\n')
+  const g = JSON.parse(orig) as { meta: Record<string, unknown> }
+  ;(g.meta.extractor as Record<string, unknown>).rulesFiles = ['pyproject.toml']
+  g.meta.manifest = buildManifest(pyTree, ['pkg/app.py', 'pkg/util.py', 'tests/test_app.py', 'pyproject.toml'])
+  fs.writeFileSync(pyGraphPath, JSON.stringify(g))
+  const before = pyCli(['stats'], pyTree)
+  eq(before.status, 0, 'config unchanged: still served')
+  fs.appendFileSync(path.join(pyTree, 'pyproject.toml'), 'drift = true\n')
+  const after = pyCli(['blast', 'helper'], pyTree)
+  eq(after.status, 3, 'config drift refuses like a continuity break')
+  ok(after.stderr.includes('extractor config changed (pyproject.toml)') && after.stderr.includes('hand-python'), 'names the file and the producer, got: ' + after.stderr)
+  fs.writeFileSync(pyGraphPath, orig)
+})
+check('F10 adjacency is derivable: an adjacency-less graph answers byte-identically', () => {
+  const orig = fs.readFileSync(pyGraphPath, 'utf8')
+  const withAdj = pyCli(['blast', 'helper', '--json'], pyTree)
+  const g = JSON.parse(orig) as Record<string, unknown>
+  delete g.adjacency
+  fs.writeFileSync(pyGraphPath, JSON.stringify(g))
+  const withoutAdj = pyCli(['blast', 'helper', '--json'], pyTree)
+  eq(withoutAdj.status, withAdj.status, 'same exit')
+  eq(withoutAdj.stdout, withAdj.stdout, 'the derived adjacency reproduces the shipped one byte-for-byte')
+  fs.writeFileSync(pyGraphPath, orig)
+})
+check('F11 the builtin producer name is reserved: an imposter without the key is a validate ERROR', () => {
+  const g = JSON.parse(fs.readFileSync(pyGraphPath, 'utf8')) as { meta: Record<string, unknown> }
+  ;(g.meta.extractor as Record<string, unknown>).name = 'webway-ts'
+  const p = path.join(WORK, 'py-imposter.json')
+  fs.writeFileSync(p, JSON.stringify(g))
+  const r = pyCli(['validate', p, '--json'], WORK)
+  eq(r.status, 1, 'imposter rejected')
+  ok((JSON.parse(r.stdout).answer as { errors: string[] }).errors.some((e) => e.includes('reserved')), 'names the reserved-name rule')
+})
+check('F12 a wrong-shape graph degrades to a named check, never a stack trace', () => {
+  const orig = fs.readFileSync(pyGraphPath, 'utf8')
+  fs.writeFileSync(pyGraphPath, JSON.stringify({ meta: {}, nodes: 'nope', edges: [] }))
+  const r = pyCli(['blast', 'helper'], pyTree)
+  eq(r.status, 1, 'unusable file is exit 1')
+  ok(r.stderr.includes('webway validate'), 'points at the conformance checker, got: ' + r.stderr)
+  ok(!r.stderr.includes('    at '), 'no stack trace leaks to the CLI face')
+  fs.writeFileSync(pyGraphPath, orig)
+})
+check('F13 zero test edges reads as unknown test knowledge, not "nothing to run"', () => {
+  const orig = fs.readFileSync(pyGraphPath, 'utf8')
+  const g = JSON.parse(orig) as { nodes: Array<Record<string, unknown>>; edges: Array<Record<string, unknown>>; adjacency: Record<string, unknown> }
+  g.edges = g.edges.filter((e) => e.kind !== 'tests')
+  delete (g.adjacency as Record<string, unknown>)['tests/test_app.py']
+  ;(g.adjacency['pkg/app.py'] as { dependedOnBy: string[] }).dependedOnBy = []
+  for (const n of g.nodes) { if (n.tested === true) { n.tested = false; n.testedHow = 'none' } }
+  fs.writeFileSync(pyGraphPath, JSON.stringify(g))
+  const u = pyCli(['untested'], pyTree)
+  ok(u.stdout.includes('no test edges — test knowledge unknown, not proven absent'), 'untested carries the note, got: ' + u.stdout)
+  const t = pyCli(['tests', 'helper'], pyTree)
+  ok(t.stdout.includes('no test edges — test knowledge unknown'), 'tests carries the note')
+  fs.writeFileSync(pyGraphPath, orig)
+})
+check('F8 rank honors meta.extractor.sourceExts — a .py diff is not dropped by the TS filter', () => {
+  const gitEnvPy = { ...process.env, GIT_AUTHOR_NAME: 'webway', GIT_AUTHOR_EMAIL: 'webway@example.com', GIT_COMMITTER_NAME: 'webway', GIT_COMMITTER_EMAIL: 'webway@example.com' }
+  const pyGit = (args: string[]): void => { execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: pyTree, stdio: 'pipe', env: gitEnvPy }) }
+  pyGit(['init', '-b', 'main'])
+  pyGit(['add', '-A'])
+  pyGit(['commit', '-m', 'base'])
+  fs.appendFileSync(path.join(pyTree, 'pkg/util.py'), '\n# probe\n')
+  pyGit(['add', '-A'])
+  pyGit(['commit', '-m', 'probe'])
+  const r = pyCli(['rank', '--since', 'HEAD~1', '--json'], pyTree)
+  eq(r.status, 0, 'rank exits 0 over a python graph, stderr: ' + r.stderr)
+  const a = JSON.parse(r.stdout).answer as { ranked: Array<{ id: string; importance: number }> }
+  eq(a.ranked.map((x) => x.id), ['pkg/util.py'], 'the .py change is ranked (importance from the python graph)')
+  eq(a.ranked[0]!.importance, 1, 'one python code file depends on util')
+})
+
+check('O5 stale-graph honesty: a continuity break stops review at the gate (exit 3, no INDEX)', () => {
+  const gpath = path.join(nxTree, '.webway', 'webway.json')
+  const orig = fs.readFileSync(gpath, 'utf8')
+  try {
+    const g = JSON.parse(orig) as { meta: Record<string, unknown> }
+    g.meta.continuityKey = 'broken-by-o5'
+    fs.writeFileSync(gpath, JSON.stringify(g))
+    const out5 = path.join(WORK, 'o5-broken')
+    const r = spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), 'review', '--base', rvBase, '--since', 'HEAD', '--out', out5], { cwd: nxTree, encoding: 'utf8' })
+    eq(r.status, 3, 'the gate refuses through review, stderr: ' + r.stderr)
+    ok(!fs.existsSync(path.join(out5, 'INDEX.md')), 'no INDEX written past the failure')
+  } finally {
+    fs.writeFileSync(gpath, orig) // an assertion failure must not strand the tree broken for later checks
+  }
+})
+
+process.stdout.write('\npython reference extractor (Tier-0, language track):\n')
+// A REAL produced non-TS graph, end to end: build-python over a pytest-shaped tree, conformance-validated,
+// queried, gated. This is the "webway supports Python" proof — file granularity, imports exact, honest note.
+const pyxTree = path.join(WORK, 'pyx')
+const pyxWrite = (rel: string, content: string): void => {
+  const p = path.join(pyxTree, rel)
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  fs.writeFileSync(p, content)
+}
+pyxWrite('pyproject.toml', '[project]\nname = "pyx"\n')
+pyxWrite('pkg/__init__.py', '')
+pyxWrite('pkg/app.py', 'from . import util\nfrom pkg.helpers import fmt\n\ndef main():\n    return util.helper() + fmt()\n')
+pyxWrite('pkg/util.py', 'def helper():\n    return 1\n')
+pyxWrite('pkg/helpers.py', 'def fmt():\n    return 2\n')
+pyxWrite('pkg/cycle_x.py', 'import pkg.cycle_y\nX = 1\n')
+pyxWrite('pkg/cycle_y.py', 'import pkg.cycle_x\nY = 1\n')
+pyxWrite('pkg/doc.py', '"""example, not code:\nimport pkg.util\n"""\nVALUE = 1\n')
+pyxWrite('tests/test_app.py', 'from pkg import app\n\ndef test_main():\n    assert app.main() == 3\n')
+pyxWrite('.venv/site.py', 'EXCLUDED = 1\n')
+pyxWrite('pkg/__pycache__/junk.py', 'EXCLUDED = 1\n')
+const pyxBuild = (outEnv?: string) => spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build-python.ts'), pyxTree], { encoding: 'utf8', env: outEnv ? { ...process.env, WEBWAY_OUT: outEnv } : { ...env2NoOut } })
+const pyxCli = (args: string[]) => spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), ...args], { cwd: pyxTree, encoding: 'utf8' })
+
+check('P1 build-python: excludes venv/__pycache__, resolves imports incl. relative + from-submodule, skips docstrings', () => {
+  const r = pyxBuild()
+  eq(r.status, 0, 'build exits 0, stderr: ' + r.stderr)
+  const g = readGraph(path.join(pyxTree, '.webway')) as { nodes: Array<{ id: string }>; edges: Array<{ from: string; to: string; kind: string; confidence: string }>; meta: Record<string, unknown> }
+  const nodeIds = g.nodes.map((n) => n.id)
+  ok(!nodeIds.some((id) => id.includes('.venv') || id.includes('__pycache__')), 'noise dirs excluded, got: ' + nodeIds.join(','))
+  const has = (from: string, to: string, kind: string): boolean => g.edges.some((e) => e.from === from && e.to === to && e.kind === kind && e.confidence === 'exact')
+  ok(has('pkg/app.py', 'pkg/util.py', 'imports'), 'from . import util -> resolved relative submodule')
+  ok(has('pkg/app.py', 'pkg/helpers.py', 'imports'), 'from pkg.helpers import fmt -> resolved absolute module')
+  ok(has('tests/test_app.py', 'pkg/app.py', 'tests'), 'a test file imports become tests edges')
+  ok(!g.edges.some((e) => e.from === 'pkg/doc.py'), 'docstring import text emits NO edge (no false exact)')
+  const cyc = (g.meta.cycles as string[][]).map((c) => [...c].sort())
+  eq(cyc, [['pkg/cycle_x.py', 'pkg/cycle_y.py']], 'the import cycle is detected')
+  eq(g.meta.runtimeCycles, g.meta.cycles, 'python cycles are all runtime cycles')
+  ok(fs.existsSync(path.join(pyxTree, '.webway', 'webway.html')), 'the project viewer ships for python too')
+})
+check('P2 the produced graph is CONFORMING (0 errors) against SPEC.md via validate', () => {
+  const r = pyxCli(['validate', path.join(pyxTree, '.webway', 'webway.json'), '--json'])
+  eq(r.status, 0, 'exit 0, stderr: ' + r.stderr)
+  const a = JSON.parse(r.stdout).answer as { ok: boolean; errors: string[] }
+  eq(a.errors, [], 'a real produced graph passes its own contract')
+})
+check('P3 the change-loop verbs answer over the python graph', () => {
+  const b = pyxCli(['blast', 'pkg/util.py', '--json'])
+  eq(b.status, 0, 'blast exits 0, stderr: ' + b.stderr)
+  const blastAns = JSON.parse(b.stdout).answer as { direct: Array<{ id: string }>; tests: Array<{ id: string }> }
+  eq(blastAns.direct.map((d) => d.id), ['pkg/app.py'], 'blast walks the python import edge')
+  ok(blastAns.tests.some((t) => t.id === 'tests/test_app.py'), 'the affected pytest file is named (transitively via app)')
+  const c = pyxCli(['cycles', '--json'])
+  const cAns = JSON.parse(c.stdout).answer as { runtime: string[][]; typeOnlyClosed: string[][] }
+  eq(cAns.runtime.length, 1, 'cycles verb reads the python SCC')
+  eq(cAns.typeOnlyClosed, [], 'nothing falsely benign')
+})
+check('P4 the gate lives: extractor-owned fresh, LAGS on drift, exit 3 on config change', () => {
+  const fresh = pyxCli(['stats'])
+  ok(fresh.stderr.includes('# webway fresh') && fresh.stderr.includes('extractor-owned: webway-python@'), 'fresh banner names the producer, got: ' + fresh.stderr)
+  fs.appendFileSync(path.join(pyxTree, 'pkg/util.py'), '\n# drift\n')
+  const lag = pyxCli(['stats'])
+  ok(lag.stderr.includes('LAGS') && lag.stderr.includes('pkg/util.py'), 'LAGS names the drifted file')
+  const cfgOrig = fs.readFileSync(path.join(pyxTree, 'pyproject.toml'), 'utf8')
+  fs.appendFileSync(path.join(pyxTree, 'pyproject.toml'), 'drift = true\n')
+  const refused = pyxCli(['blast', 'pkg/util.py'])
+  eq(refused.status, 3, 'rulesFiles drift refuses')
+  ok(refused.stderr.includes('extractor config changed (pyproject.toml)'), 'names the config file, got: ' + refused.stderr)
+  fs.writeFileSync(path.join(pyxTree, 'pyproject.toml'), cfgOrig)
+})
+check('P5 build-python is deterministic (two builds byte-identical minus builtAt)', () => {
+  const out2 = path.join(WORK, 'pyx-out2')
+  fs.mkdirSync(out2, { recursive: true })
+  eq(pyxBuild(out2).status, 0, 'second build exits 0')
+  const a = readGraph(path.join(pyxTree, '.webway')) as { meta: Record<string, unknown> }
+  const b = readGraph(out2) as { meta: Record<string, unknown> }
+  // The first build predates P4's util.py drift only in manifest stamps — rebuildable check: compare structure
+  // minus builtAt and manifest (P4 mutated util.py bytes after build 1; build 2 sees the drifted tree).
+  delete a.meta.builtAt; delete b.meta.builtAt; delete a.meta.manifest; delete b.meta.manifest
+  eq(stableStringify(a), stableStringify(b), 'same tree structure -> byte-identical graph (modulo builtAt/manifest)')
+})
+
+process.stdout.write('\ngo reference extractor (Tier-0, language track):\n')
+// Go's import unit is the PACKAGE: an edge lands on every non-test file of the imported dir. In-package
+// _test.go files test their package without importing it — the convention is made explicit as tests edges.
+const goxTree = path.join(WORK, 'gox')
+const goxWrite = (rel: string, content: string): void => {
+  const p = path.join(goxTree, rel)
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  fs.writeFileSync(p, content)
+}
+goxWrite('go.mod', 'module example.com/demo\n\ngo 1.22\n')
+goxWrite('main.go', 'package main\n\nimport (\n\t"fmt"\n\t"example.com/demo/svc"\n)\n\nfunc main() {\n\tfmt.Println(svc.Fetch())\n}\n')
+goxWrite('svc/db.go', 'package svc\n\nfunc Fetch() int {\n\treturn 1\n}\n')
+goxWrite('svc/api.go', 'package svc\n\nimport "example.com/demo/util"\n\nfunc Handle() string {\n\treturn util.Format(Fetch())\n}\n')
+goxWrite('util/format.go', 'package util\n\n/* header comment mentioning\nimport "example.com/demo/svc"\nmust emit nothing */\n// import "example.com/demo/svc" — nor this\n\nimport "fmt"\n\nfunc Format(n int) string {\n\treturn fmt.Sprint(n)\n}\n')
+goxWrite('svc/db_test.go', 'package svc\n\nimport (\n\t"testing"\n\t"example.com/demo/util"\n)\n\nfunc TestFetch(t *testing.T) {\n\tif util.Format(Fetch()) != "1" {\n\t\tt.Fail()\n\t}\n}\n')
+goxWrite('svc/external_test.go', 'package svc_test\n\nimport "testing"\n\nfunc TestExternalHarness(t *testing.T) {\n\tt.Helper()\n}\n')
+goxWrite('vendor/junk/x.go', 'package junk\n')
+goxWrite('svc/testdata/fixture.go', 'package fixture\n')
+const goxBuild = (out?: string) => spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'build-go.ts'), goxTree], { encoding: 'utf8', env: out ? { ...process.env, WEBWAY_OUT: out } : { ...env2NoOut } })
+const goxCli = (args: string[]) => spawnSync(tsxBin, [path.join(TOOL_DIR, 'src', 'query.ts'), ...args], { cwd: goxTree, encoding: 'utf8' })
+
+check('G1 build-go: package-dir edge fan, external/stdlib emit nothing, comments inert, vendor/testdata skipped', () => {
+  const r = goxBuild()
+  eq(r.status, 0, 'build exits 0, stderr: ' + r.stderr)
+  const g = readGraph(path.join(goxTree, '.webway')) as { nodes: Array<{ id: string }>; edges: Array<{ from: string; to: string; kind: string; confidence: string }>; meta: Record<string, unknown> }
+  const ids = g.nodes.map((n) => n.id)
+  ok(!ids.some((id) => id.startsWith('vendor/') || id.includes('/testdata/')), 'vendor/testdata excluded, got: ' + ids.join(','))
+  const has = (from: string, to: string, kind: string): boolean => g.edges.some((e) => e.from === from && e.to === to && e.kind === kind && e.confidence === 'exact')
+  ok(has('main.go', 'svc/db.go', 'imports') && has('main.go', 'svc/api.go', 'imports'), 'importing a package fans to every file of its dir')
+  ok(has('svc/api.go', 'util/format.go', 'imports'), 'cross-package import resolved under the module path')
+  ok(!g.edges.some((e) => e.from === 'util/format.go' && e.to.startsWith('svc/')), 'comment-text imports emit nothing')
+  ok(has('svc/db_test.go', 'svc/db.go', 'tests') && has('svc/db_test.go', 'svc/api.go', 'tests'), 'in-package test exercises its own package (no import needed)')
+  ok(has('svc/db_test.go', 'util/format.go', 'tests'), 'a test file import becomes a tests edge')
+  ok(!g.edges.some((e) => e.from === 'svc/external_test.go' && (e.to === 'svc/db.go' || e.to === 'svc/api.go')), 'external package tests do not gain false implicit sibling coverage')
+  eq(g.meta.cycles, [], 'no cycles (they are illegal in Go)')
+  eq(g.meta.runtimeCycles, g.meta.cycles, 'runtimeCycles mirrors cycles')
+})
+check('G2 the produced Go graph is CONFORMING (0 errors) against SPEC.md', () => {
+  const r = goxCli(['validate', path.join(goxTree, '.webway', 'webway.json'), '--json'])
+  eq(r.status, 0, 'exit 0, stderr: ' + r.stderr)
+  eq((JSON.parse(r.stdout).answer as { errors: string[] }).errors, [], 'zero conformance errors')
+})
+check('G3 the change-loop verbs answer over the Go graph', () => {
+  const b = goxCli(['blast', 'util/format.go', '--json'])
+  eq(b.status, 0, 'blast exits 0, stderr: ' + b.stderr)
+  const a = JSON.parse(b.stdout).answer as { direct: Array<{ id: string }>; transitive: Array<{ id: string }>; tests: Array<{ id: string }> }
+  eq(a.direct.map((d) => d.id), ['svc/api.go'], 'direct dependent via the import edge')
+  ok(a.transitive.some((t) => t.id === 'main.go'), 'main.go reached transitively through the package fan')
+  ok(a.tests.some((t) => t.id === 'svc/db_test.go'), 'the Go test to run is named')
+})
+check('G4 the gate lives on Go: extractor-owned fresh, LAGS, go.mod change refuses', () => {
+  const fresh = goxCli(['stats'])
+  ok(fresh.stderr.includes('# webway fresh') && fresh.stderr.includes('extractor-owned: webway-go@'), 'fresh banner names the producer, got: ' + fresh.stderr)
+  fs.appendFileSync(path.join(goxTree, 'svc/db.go'), '\n// drift\n')
+  ok(goxCli(['stats']).stderr.includes('LAGS'), 'LAGS on source drift')
+  const modOrig = fs.readFileSync(path.join(goxTree, 'go.mod'), 'utf8')
+  fs.appendFileSync(path.join(goxTree, 'go.mod'), '\n// drift\n')
+  const refused = goxCli(['blast', 'util/format.go'])
+  eq(refused.status, 3, 'go.mod drift refuses (rulesFiles)')
+  ok(refused.stderr.includes('extractor config changed (go.mod)'), 'names go.mod, got: ' + refused.stderr)
+  fs.writeFileSync(path.join(goxTree, 'go.mod'), modOrig)
+})
+check('G5 build-go is deterministic', () => {
+  const out2 = path.join(WORK, 'gox-out2')
+  fs.mkdirSync(out2, { recursive: true })
+  eq(goxBuild(out2).status, 0, 'second build exits 0')
+  const a = readGraph(path.join(goxTree, '.webway')) as { meta: Record<string, unknown> }
+  const b = readGraph(out2) as { meta: Record<string, unknown> }
+  delete a.meta.builtAt; delete b.meta.builtAt; delete a.meta.manifest; delete b.meta.manifest
+  eq(stableStringify(a), stableStringify(b), 'same tree -> identical structure (modulo builtAt/manifest stamps)')
 })
 
 fs.rmSync(WORK, { recursive: true, force: true })

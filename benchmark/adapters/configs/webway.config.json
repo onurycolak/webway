@@ -1,0 +1,49 @@
+{
+  "adapter_schema": 1,
+  "condition": "webway",
+  "product_binary": "webway",
+  "setup_commands": [
+    [
+      "npm",
+      "ci"
+    ]
+  ],
+  "index_commands": [
+    [
+      "webway",
+      "build"
+    ],
+    [
+      "webway",
+      "init"
+    ]
+  ],
+  "version_probe": [
+    "npm",
+    "ls",
+    "--global",
+    "--depth",
+    "0",
+    "webway"
+  ],
+  "expected_identity": {
+    "name": "webway",
+    "version": "0.6.0",
+    "commit": "SEAL-TIME-ITEM-webway-0.6.0-release-sha"
+  },
+  "workflow_surface": "mcp_and_init_fragment",
+  "mcp_config": {
+    "mcpServers": {
+      "webway": {
+        "command": "webway",
+        "args": [
+          "mcp"
+        ]
+      }
+    }
+  },
+  "index_artifact_paths": [
+    ".webway/"
+  ],
+  "note": "TODO before a frozen run: (1) expected_identity.commit - webway 0.6.0 was not a committed/tagged release at authoring time; pin the release sha. (2) version_probe uses npm ls --global because webway 0.6.0 ships no --version flag (verified against the 0.6.0 CLI); re-verify against the actual install method. webway build / webway init / webway mcp verified present in the 0.6.0 CLI surface."
+}

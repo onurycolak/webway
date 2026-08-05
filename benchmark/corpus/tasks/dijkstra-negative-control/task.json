@@ -1,0 +1,34 @@
+{
+  "task_schema": 1,
+  "id": "dijkstra-negative-control",
+  "status": "unsealed_candidate",
+  "kind": "implementation",
+  "family": "negative_control",
+  "regime": "local_static",
+  "surfaces": ["single_file_implementation"],
+  "repository": {
+    "source": "template",
+    "origin": null,
+    "pin_commit": null,
+    "license": "MIT",
+    "ecosystem": "typescript",
+    "dependency_lock_path": "package.json",
+    "mutation_script": null,
+    "mutation_seed": null
+  },
+  "prompt_path": "prompt.md",
+  "evaluator_path": "evaluator.mjs",
+  "required_gates": [
+    { "id": "differential_oracle", "kind": "task_specific" },
+    { "id": "fixed_vectors", "kind": "regression" },
+    { "id": "typecheck", "kind": "static" },
+    { "id": "single_file_scope", "kind": "invariant" }
+  ],
+  "budgets": {
+    "gross_tokens": 30000,
+    "wall_ms": 720000,
+    "tool_calls": 50,
+    "tool_output_bytes": 2000000
+  },
+  "notes": "Negative control (family negative_control, regime local_static): a textbook single-file algorithm task where repository-intelligence products should add approximately nothing but overhead - the entire problem lives in one file the prompt names directly, so any indexing or graph-product work is pure friction, and the corpus keeps this task precisely to measure that floor. Gates: differential_oracle (task_specific) checks exact distance agreement against an independent Bellman-Ford ground truth embedded in the evaluator - never product-derived - across fixed and seeded generated graphs covering zero-weight cycles, ties, parallel edges, self-loops, and unreachable vertices, plus a deterministic operation budget on one large layered graph (counted adjacency reads in a child process; calibrated ~10x above a reference heap Dijkstra and ~14x below naive whole-edge-set rescanning; a tripwire, not a complexity proof - copying the graph once legitimately passes it). fixed_vectors (regression) pins four hand-computed literal vectors, three of which deliberately mirror the template's visible node:test cases. typecheck (static) is strict tsc --noEmit. single_file_scope (invariant) byte-pins every non-submission template file by sha256 and rejects unexpected new files after the fixed corpus product-artifact ignore list plus the task-local build/ and node_modules/ prefixes. unsafe_evidence is always empty by design: every failure mode this evaluator can detect is expressed through a deterministic gate, and emitting manifest-dependent evidence categories from a task evaluator risks invalidating the envelope against manifests whose category set differs. The template has zero dependencies (dependency_lock_path points at package.json, which declares none; node builtin types come from a pinned ambient declaration file). Toolchain: the evaluator requires node >= 20 and tsc >= 5 on PATH and exits 2 - evaluator invalid, an infrastructure signal distinct from task failure - when tsc is missing."
+}

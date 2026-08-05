@@ -18,3 +18,6 @@ node_modules/
 
 # Internal working notes + cited design research (kept local, not part of the package)
 docs/
+
+# Benchmark heavy artifacts: clones, caches, image contexts, experiment state (never shipped)
+benchmark-work/

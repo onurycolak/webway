@@ -10,8 +10,9 @@ export { SCHEMA_VERSION }
 
 // A change to any of these means an existing graph was built by different rules -> discard + full-rebuild.
 // scc.ts is included: it computes meta.cycles, which is graph CONTENT. graph-core.mjs, runner.ts, and
-// inline-viewer.ts are intentionally excluded: query/launcher plumbing (runner only decides how build.ts is
-// spawned) and the html-packaging step (inline-viewer shapes only webway.html, never webway.json's content).
+// inline-viewer.ts and flow.ts are intentionally excluded: query/launcher plumbing (runner only decides how
+// build.ts is spawned), HTML packaging, and the semantic overlay never shape webway.json. Flow Atlas carries
+// its own source-folded flowContinuityKey, which its loader checks without invalidating structural queries.
 // Every file under src/build/ (extract + assemble, plus later cache/plan) joins automatically via the directory
 // fold below: a forgotten explicit listing would be silent wrong-rules reuse (under-invalidation), while the
 // directory fold's only failure mode is a spurious rebuild — the safe direction.

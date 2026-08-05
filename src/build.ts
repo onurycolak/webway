@@ -5,12 +5,13 @@ import { computeContinuityKey, computeContinuityParts } from './continuity'
 import { writeViewerHtml } from './inline-viewer'
 import { resolveRoot } from './root'
 import { TOOL_DIR } from './runner'
-import { buildOutDir, GRAPH_JSON, WEBWAY_DIRNAME } from './paths'
+import { buildOutDir, FLOW_JSON, GRAPH_JSON, WEBWAY_DIRNAME } from './paths'
 import { isIgnoredSource, type Manifest } from './manifest'
 import { extractProgram, type FileFacts } from './build/extract'
 import { assembleGraph } from './build/assemble'
 import { writeAtomic, writeCache, loadCache } from './build/cache'
 import { planBuild } from './build/plan'
+import { writeFlowAtlas, type FlowAtlas } from './flow'
 
 // argv: the first NON-flag positional is the project root (hooks pass none -> resolveRoot walks up from cwd;
 // watch passes ROOT; reconcile passes root + --cold). --cold forces the drift-free full rebuild past the planner.
@@ -156,7 +157,20 @@ const graph = assembleGraph({
 fs.mkdirSync(OUT_DIR, { recursive: true })
 const jsonPath = path.join(OUT_DIR, GRAPH_JSON)
 
+// Retire the previous graph-bound overlay before publishing a new graph. If removal fails, abort before the
+// graph changes; otherwise a later adapter failure could leave an older flow.json looking live beside it.
+fs.rmSync(path.join(OUT_DIR, FLOW_JSON), { force: true })
 writeAtomic(jsonPath, JSON.stringify(graph))
+
+// The semantic overlay is additive and non-critical: structural answers remain available if a framework pack
+// fails. Its fingerprint binds it to this exact graph, so readers reject a stranded/older overlay rather than
+// mixing facts from two builds.
+let flowAtlas: FlowAtlas | null = null
+try {
+  flowAtlas = writeFlowAtlas(ROOT, graph, OUT_DIR)
+} catch (e) {
+  process.stderr.write('Flow Atlas generation failed (webway.json is still valid): ' + (e instanceof Error ? e.message : String(e)) + '\n')
+}
 
 // Cache is written AFTER the graph (the user-facing artifact must land first) and is best-effort: writeCache
 // swallows + warns on failure, so a cache problem only makes the NEXT build cold, never breaks this one.
@@ -164,7 +178,7 @@ writeCache(OUT_DIR, { continuityKey, manifest: graph.meta.manifest as Manifest, 
 
 // Viewer packaging is isolated (src/inline-viewer.ts) and non-critical: a failure must not kill the json write.
 try {
-  writeViewerHtml(graph, TOOL_DIR, OUT_DIR)
+  writeViewerHtml(graph, TOOL_DIR, OUT_DIR, flowAtlas)
 } catch (e) {
   process.stderr.write('viewer HTML generation failed (json is still written): ' + (e instanceof Error ? e.message : String(e)) + '\n')
 }

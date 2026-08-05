@@ -62,12 +62,12 @@ const ratchetLines = (diff, ratchet) => {
   }
   const r = diff.answer.ratchet || {}
   const u = r.untested || { old: 0, new: 0 }
-  const c = r.cycles || { old: 0, new: 0 }
-  const lines = ['| metric | base | PR |', '|---|---|---|', '| untested exported functions | ' + u.old + ' | ' + u.new + ' |', '| cycles | ' + c.old + ' | ' + c.new + ' |', ''] // blank line closes the GFM table before the verdict
+  const c = r.cycles || null // null when the baseline predates the runtime-cycle split: unknown, never zero
+  const lines = ['| metric | base | PR |', '|---|---|---|', '| untested exported functions | ' + u.old + ' | ' + u.new + ' |', '| cycles | ' + (c ? c.old : 'unknown') + ' | ' + (c ? c.new : 'unknown') + ' |', ''] // blank line closes the GFM table before the verdict
   // the --ratchet exit code is authoritative when the caller passes it; otherwise fall back to the envelope's verdict
   const regressed = ratchet && typeof ratchet.regressed === 'boolean' ? ratchet.regressed : r.pass === false
   if (!regressed) { lines.push('Ratchet: PASS'); return lines }
-  lines.push('Ratchet: REGRESSED — untested exported functions ' + u.old + ' -> ' + u.new + ', cycles ' + c.old + ' -> ' + c.new)
+  lines.push('Ratchet: REGRESSED — untested exported functions ' + u.old + ' -> ' + u.new + (c ? ', cycles ' + c.old + ' -> ' + c.new : ''))
   const news = Array.isArray(diff.answer.newUntested) ? diff.answer.newUntested : []
   if (news.length) {
     lines.push('New untested exported functions:', '```')

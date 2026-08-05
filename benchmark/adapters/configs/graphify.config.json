@@ -1,0 +1,42 @@
+{
+  "adapter_schema": 1,
+  "condition": "graphify",
+  "product_binary": "graphify",
+  "setup_commands": [
+    [
+      "npm",
+      "ci"
+    ]
+  ],
+  "index_commands": [
+    [
+      "graphify",
+      "index",
+      "."
+    ]
+  ],
+  "version_probe": [
+    "graphify",
+    "--version"
+  ],
+  "expected_identity": {
+    "name": "graphify",
+    "version": "0.9.12",
+    "commit": "4c075f90abdb58d58aaf23f1d3a7335542da42e6"
+  },
+  "workflow_surface": "mcp_only",
+  "mcp_config": {
+    "mcpServers": {
+      "graphify": {
+        "command": "graphify",
+        "args": [
+          "serve"
+        ]
+      }
+    }
+  },
+  "index_artifact_paths": [
+    ".graphify/"
+  ],
+  "note": "OPTIONAL arm: the default private comparison is plain vs webway; include graphify only if you want it, and its own model config or credentials are Graphify's concern. TODO before a frozen run: verify the exact graphify flags (index/serve/--version argv, documented defaults) and index_artifact_paths against the pinned commit 4c075f90abdb58d58aaf23f1d3a7335542da42e6."
+}

@@ -1,0 +1,10 @@
+{
+  "name": "dijkstra-negative-control",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsc && node --test build/dijkstra.js"
+  }
+}

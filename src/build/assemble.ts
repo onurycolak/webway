@@ -1,14 +1,14 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { buildManifest } from '../manifest'
+import { buildManifest, SOURCE_EXTS } from '../manifest'
 import { computeCycles } from '../scc'
 import { SCHEMA_VERSION, type EdgeKind, type Confidence, type GNode, type GEdge, type Graph } from '../schema'
 import type { ContinuityParts } from '../continuity'
 import type { FileFacts } from './extract'
 
-// The hand-kept sidecars that shape the graph beyond extraction. Exported so the cache header (2b-3) can hold
-// the same list — a manifest key in this set is a sidecar (never an extraction entry).
-export const SIDECAR_FILES = ['webway.annotations.json', 'webway.wires.json']
+// The hand-kept sidecars that shape graph presentation/wiring or its semantic overlay. Exported so the cache
+// header can hold the same list — a manifest key in this set is a sidecar (never an extraction entry).
+export const SIDECAR_FILES = ['webway.annotations.json', 'webway.wires.json', 'webway.flows.json']
 
 // THE one decision: facts + sidecars -> Graph. Owns addEdge (the merge/self-loop/dedup discipline) and the
 // nodes.has gate at the right altitude: extraction emits ungated candidates, assembly gates every `to` against
@@ -185,6 +185,22 @@ export const assembleGraph = ({ root, toolDir, facts, tsVersion, continuityKey, 
 
   const cycles = computeCycles(nodeList.map((n) => n.id), adjacency)
 
+  // Runtime cycles: SCCs over VALUE edges only. A type-only edge is real compile-time coupling (it stays in
+  // blast/deps/importance/mutual), but TypeScript erases it, so a cycle that needs it to close has no runtime
+  // init hazard. Derived from the same sorted edges as `adjacency`, so warm/cold byte-identity holds.
+  const runtimeAdjacency: Graph['adjacency'] = {}
+  const ensureRt = (id: string) => (runtimeAdjacency[id] ??= { dependsOn: [], dependedOnBy: [] })
+  for (const e of edges) {
+    if (e.typeOnly) continue
+    ensureRt(e.from).dependsOn.push(e.to)
+    ensureRt(e.to).dependedOnBy.push(e.from)
+  }
+  for (const v of Object.values(runtimeAdjacency)) {
+    v.dependsOn = [...new Set(v.dependsOn)]
+    v.dependedOnBy = [...new Set(v.dependedOnBy)]
+  }
+  const runtimeCycles = computeCycles(nodeList.map((n) => n.id), runtimeAdjacency)
+
   const fileRels = nodeList.filter((n) => n.kind === 'file' || n.kind === 'test').map((n) => n.id)
   // Sidecars shape the graph, so the gate must see their drift (edit them -> the manifest LAGS until rebuild).
   const sidecars = SIDECAR_FILES.filter((f) => fs.existsSync(path.join(root, f)))
@@ -211,16 +227,20 @@ export const assembleGraph = ({ root, toolDir, facts, tsVersion, continuityKey, 
       untestedExportedFunctions: untestedSource,
       weaklyTestedExportedFunctions: weaklyTestedSource,
       cycles,
+      runtimeCycles, // additive meta (0.6.0), schema stays 7 — same precedent as `build` below
       wiresLoaded: wireCount,
       wiresSkipped,
       orphanAnnotations,
       builtAt: new Date().toISOString(),
       schemaVersion: SCHEMA_VERSION,
+      // The builtin eats its own protocol (SPEC.md): 'webway-ts' is the reserved producer name; sourceExts
+      // feeds impact/rank's diff filter through the same meta a foreign extractor would declare.
+      extractor: { name: 'webway-ts', version: ((): string => { try { return String((JSON.parse(fs.readFileSync(path.join(toolDir, 'package.json'), 'utf8')) as { version?: unknown }).version ?? '0') } catch { return '0' } })(), sourceExts: SOURCE_EXTS },
       build, // additive observability (mode + counts); schema stays 7 (no node/edge shape change).
       continuityKey,
       continuityParts,
       manifest: buildManifest(root, [...fileRels, ...sidecars]),
-      note: 'Structural graph from the TypeScript compiler. imports + uses + file-level test edges = exact; calls + symbol-precise test edges + wires = inferred. uses = a named import/re-export specifier resolved to its declaring symbol (file -> symbol). Edges may carry typeOnly (compile-time-only import: real breakage, no runtime impact) and reexport (star re-export republishes the target module). importance = distinct dependent CODE files (a file that both imports and calls one symbol counts once); tests excluded and surfaced separately. Symbol nodes carry line..endLine. "tested" = a test imports the file (file) or exercises the named symbol (symbol); NOT coverage. untestedExportedFunctions = no symbol test (none + file-incidental); weaklyTestedExportedFunctions = the file-incidental subset. meta.cycles = non-trivial dependency cycles. meta.manifest + continuityKey drive the freshness gate.',
+      note: 'Structural graph from the TypeScript compiler. imports + uses + file-level test edges = exact; calls + symbol-precise test edges + wires = inferred. uses = a named import/re-export specifier resolved to its declaring symbol (file -> symbol). Edges may carry typeOnly (compile-time-only import: real breakage, no runtime impact) and reexport (star re-export republishes the target module). importance = distinct dependent CODE files (a file that both imports and calls one symbol counts once); tests excluded and surfaced separately. Symbol nodes carry line..endLine. "tested" = a test imports the file (file) or exercises the named symbol (symbol); NOT coverage. untestedExportedFunctions = no symbol test (none + file-incidental); weaklyTestedExportedFunctions = the file-incidental subset. meta.cycles = non-trivial dependency cycles. meta.runtimeCycles = the subset over value edges only (a cycle absent there is closed by type-only edges: compile-time placement, no runtime hazard). meta.manifest + continuityKey drive the freshness gate.',
     },
     nodes: nodeList,
     edges,

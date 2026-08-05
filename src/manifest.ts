@@ -2,6 +2,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import * as crypto from 'node:crypto'
 import * as ts from 'typescript'
+import { isGitBlobSha } from './schema'
 
 export interface FileStamp {
   mtime: number
@@ -9,7 +10,18 @@ export interface FileStamp {
   sha: string
 }
 
-export type Manifest = Record<string, FileStamp>
+// The portable contract stores only the content hash. Native producers add the stat pair as a read-avoidance
+// hint; a manifest may mix the two forms because the sha has identical meaning in both.
+export type ManifestEntry = string | FileStamp
+export type Manifest = Record<string, ManifestEntry>
+
+const isFileStamp = (value: unknown): value is FileStamp => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const stamp = value as Partial<FileStamp>
+  return Number.isInteger(stamp.mtime) && Number(stamp.mtime) >= 0 &&
+    Number.isInteger(stamp.size) && Number(stamp.size) >= 0 &&
+    isGitBlobSha(stamp.sha)
+}
 
 const relOf = (root: string, abs: string): string => path.relative(root, abs).split(path.sep).join('/')
 
@@ -24,7 +36,11 @@ const relOf = (root: string, abs: string): string => path.relative(root, abs).sp
 export const SOURCE_EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts', '.json']
 export const isIgnoredSource = (p: string): boolean => {
   const s = p.split(path.sep).join('/')
-  return s.endsWith('.d.ts') || s.includes('/node_modules/') || s.includes('/.next/') || s.includes('/.git/')
+  // '/.webway/' = the tool's own artifact dir (paths.ts WEBWAY_DIRNAME): when a repo COMMITS it (no gitignore),
+  // its .json artifacts pass the SOURCE_EXTS filter and leak into impact/rank as phantom "changed sources", and
+  // build writes needlessly wake the watcher. Dot-anchored — a user's own webway/ SOURCE dir stays analysed
+  // (see the NOTE above; this is the artifact dir, not the tool's name).
+  return s.endsWith('.d.ts') || s.includes('/node_modules/') || s.includes('/.next/') || s.includes('/.git/') || s.includes('/.webway/')
 }
 
 // Enumerates the TS project's resolved files (honors tsconfig include/exclude, allowJs, resolveJsonModule),
@@ -72,9 +88,12 @@ export interface ManifestDiff {
   deleted: string[]
 }
 
-// stat every current source; hash ONLY the ones whose (mtime,size) moved; the sha is the arbiter.
-// A file that vanishes mid-walk (common while git hooks rebuild during a checkout) is skipped, not fatal.
-export const diffManifest = (root: string, old: Manifest): ManifestDiff => {
+// Stat every manifest file. Optimized stamps hash only when (mtime,size) moves; portable SHA entries always
+// hash. The SHA is the arbiter, a missing file is deleted, and an unexpected read failure is changed (fail-safe).
+// opts.skipAdded: the added-file scan needs the TS project's tsconfig (listSources). For a foreign-extractor
+// graph (SPEC.md, meta.extractor) the reader has no tsconfig to scan — changed/deleted stay exact (they only
+// rehash the manifest's own keys), added-detection is the producer's job and the banner says so.
+export const diffManifest = (root: string, old: Manifest, opts?: { skipAdded?: boolean }): ManifestDiff => {
   const changed: string[] = []
   const added: string[] = []
   const deleted: string[] = []
@@ -90,23 +109,35 @@ export const diffManifest = (root: string, old: Manifest): ManifestDiff => {
       continue
     }
 
-    const prev = old[rel]!
-    if (Math.floor(st.mtimeMs) === prev.mtime && st.size === prev.size) continue
+    const prev: unknown = old[rel]
+    const stamp = isFileStamp(prev) ? prev : undefined
+    // Portable SHA entries have no stat hint, so they deliberately re-hash on every check. A malformed value
+    // can never take the fast path: validate rejects it, and readers conservatively report drift if one leaks in.
+    if (stamp && Math.floor(st.mtimeMs) === stamp.mtime && st.size === stamp.size) continue
+    if (!isGitBlobSha(prev) && !stamp) {
+      changed.push(rel)
+      continue
+    }
 
     let content: Buffer
     try {
       content = fs.readFileSync(abs)
     } catch {
+      // stat succeeded but the read did not (race, permissions, non-file): never turn uncertainty into "fresh".
+      changed.push(rel)
       continue
     }
 
-    if (blobSha(content) !== prev.sha) changed.push(rel)
+    const expected = stamp ? stamp.sha : prev
+    if (blobSha(content) !== expected) changed.push(rel)
   }
 
   // added = current project source files not present in the manifest
-  for (const abs of listSources(root)) {
-    const rel = relOf(root, abs)
-    if (!(rel in old)) added.push(rel)
+  if (!opts?.skipAdded) {
+    for (const abs of listSources(root)) {
+      const rel = relOf(root, abs)
+      if (!Object.prototype.hasOwnProperty.call(old, rel)) added.push(rel)
+    }
   }
 
   return { changed, added, deleted }

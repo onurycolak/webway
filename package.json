@@ -1,7 +1,7 @@
 {
   "name": "webway",
-  "version": "0.5.0",
-  "description": "Honest blast-radius for a TypeScript codebase: if I change X, what else breaks — and is it tested? Token-cheap ranked answers for AI agents, plus a self-contained offline treemap for humans.",
+  "version": "0.6.0",
+  "description": "Honest blast-radius for a TypeScript codebase: if I change X, what else breaks — and is it tested? Token-cheap ranked answers and bounded context packets for AI agents, plus a self-contained offline project viewer for humans.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/onurycolak/webway.git"
@@ -18,15 +18,31 @@
     "viewer",
     "bin",
     "test",
+    "benchmark",
     "dist",
+    "ARCHITECTURE.md",
+    "GRAPHIFY-GAP.md",
+    "SPEC.md",
+    "FLOW-SPEC.md",
     "webway.annotations.example.json",
+    "webway.flows.example.json",
     "README.md",
     "ROADMAP.md",
     "LICENSE"
   ],
   "exports": {
-    "./schema": "./dist/schema.js",
-    "./graph-core": "./dist/graph-core.js",
+    "./schema": {
+      "types": "./src/schema.ts",
+      "default": "./dist/schema.js"
+    },
+    "./graph-core": {
+      "types": "./src/graph-core.d.ts",
+      "default": "./dist/graph-core.js"
+    },
+    "./flow": {
+      "types": "./src/flow-public.d.ts",
+      "default": "./dist/flow.js"
+    },
     "./package.json": "./package.json"
   },
   "engines": {
@@ -36,9 +52,10 @@
     "build": "tsx src/build.ts",
     "watch": "tsx src/daemon.ts run",
     "test": "tsx test/run.ts",
+    "benchmark:test": "node benchmark/harness.mjs self-test",
     "typecheck": "tsc --noEmit",
-    "bundle": "esbuild src/query.ts src/build.ts src/daemon.ts src/mcp.ts src/install-hooks.ts src/schema.ts src/graph-core.mjs --bundle --platform=node --format=cjs --outdir=dist --external:typescript --log-level=warning",
-    "prepublishOnly": "npm run bundle && npm test"
+    "bundle": "esbuild src/query.ts src/build.ts src/build-python.ts src/build-go.ts src/daemon.ts src/mcp.ts src/install-hooks.ts src/schema.ts src/flow.ts src/graph-core.mjs --bundle --platform=node --format=cjs --outdir=dist --external:typescript --log-level=warning",
+    "prepublishOnly": "npm run bundle && npm test && npm run benchmark:test"
   },
   "dependencies": {
     "tsx": "^4.0.0"

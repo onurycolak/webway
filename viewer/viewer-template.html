@@ -41,7 +41,14 @@
       /* mode switch is instant by design — the canvas zoom is the motion; a grid transition would clip
          right-aligned panel content mid-flight */
       #app { display: grid; height: 100vh; grid-template-columns: 264px minmax(0,1fr) 0px; }
-      body[data-mode="focus"] #app { grid-template-columns: 264px minmax(0,1fr) 372px; }
+      body[data-mode="overview"] #app, body[data-mode="flows"] #app,
+      body[data-mode="risk"] #app, body[data-mode="dependencies"] #app {
+        grid-template-columns: 0 minmax(0,1fr) 0;
+      }
+      body[data-mode="focus"] #app { grid-template-columns: 0 minmax(0,1fr) 372px; }
+      body[data-mode="overview"] #rail, body[data-mode="flows"] #rail,
+      body[data-mode="risk"] #rail, body[data-mode="dependencies"] #rail,
+      body[data-mode="focus"] #rail { visibility: hidden; overflow: hidden; }
 
       /* ---------- rail ---------- */
       #rail { background: var(--panel); border-right: 1px solid var(--line); display: flex;
@@ -83,6 +90,13 @@
       #main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--stage); }
       #topbar { display: flex; align-items: center; gap: 14px; padding: 10px 18px;
         border-bottom: 1px solid var(--line); background: var(--panel); }
+      #topbar #railfoot { flex: none; padding: 0; border: none; gap: 6px; }
+      #topbar .ghostbtn { flex: none; min-width: 34px; padding: 6px 9px; }
+      #homeBrand { display: flex; align-items: center; gap: 8px; color: var(--text); font-weight: 650;
+        flex: none; padding: 3px 5px; border-radius: 6px; }
+      #homeBrand::before { content: ''; width: 8px; height: 8px; border-radius: 2px; background: var(--accent);
+        transform: rotate(45deg); }
+      #homeBrand:hover { background: var(--accent-soft); }
       #crumb { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-3);
         overflow: hidden; white-space: nowrap; min-width: 0; flex: 1; }
       #crumb a { color: var(--text-2); cursor: pointer; text-decoration: none; padding: 2px 4px; border-radius: 4px; }
@@ -109,12 +123,27 @@
 
       /* ---------- stage ---------- */
       #stage { position: relative; flex: 1; min-height: 0; }
-      #tm { position: absolute; inset: 0; display: block; cursor: default; }
-      #wire { position: absolute; inset: 0; display: none; }
-      #ego { position: absolute; inset: 0; display: none; }
-      body[data-mode="focus"] #tm, body[data-mode="wiring"] #tm { display: none; }
+      #overview, #flows, #risk, #dependencies { position: absolute; inset: 0; display: none; overflow: auto; padding: 34px clamp(22px, 4vw, 58px) 48px; }
+      /* canvas/svg are replaced elements: absolute inset alone leaves them at intrinsic 300x150, so size explicitly */
+      #tm { position: absolute; top: 58px; left: 0; width: 100%; height: calc(100% - 58px); display: none; cursor: default; }
+      #wire { position: absolute; top: 58px; left: 0; width: 100%; height: calc(100% - 58px); display: none; }
+      #ego { position: absolute; inset: 0; width: 100%; height: 100%; display: none; }
+      body[data-mode="overview"] #overview { display: block; }
+      body[data-mode="flows"] #flows { display: block; }
+      body[data-mode="risk"] #risk { display: block; }
+      body[data-mode="dependencies"] #dependencies { display: block; }
+      body[data-mode="map"] #tm { display: block; }
       body[data-mode="focus"] #ego { display: block; }
       body[data-mode="wiring"] #wire { display: block; }
+      #expertbar { position: absolute; inset: 0 0 auto; min-height: 58px; z-index: 5; display: none;
+        align-items: center; justify-content: space-between; gap: 20px; padding: 9px 18px;
+        border-bottom: 1px solid var(--line); background: var(--panel); }
+      body[data-mode="map"] #expertbar, body[data-mode="wiring"] #expertbar { display: flex; }
+      #expertbar strong { display: block; font-size: 12.5px; }
+      #expertbar span { display: block; color: var(--text-2); font-size: 10.5px; }
+      body[data-mode="overview"] #risksec, body[data-mode="overview"] #legend,
+      body[data-mode="flows"] #risksec, body[data-mode="flows"] #legend { display: none; }
+      body[data-mode="overview"] #hubsec, body[data-mode="flows"] #hubsec { flex: 1; overflow-y: auto; }
       #lens { display: flex; gap: 2px; background: var(--panel-2); border: 1px solid var(--line-2);
         border-radius: 8px; padding: 2px; flex: none; }
       #lens button { padding: 4px 12px; border-radius: 6px; font-size: 12px; color: var(--text-2); }
@@ -133,6 +162,278 @@
       .chip.ok { background: var(--tested-bg); color: var(--tested); }
       .chip.bad { background: var(--untested-bg); color: var(--untested); }
       .chip.note { background: var(--panel-3); color: var(--text-2); font-weight: 500; }
+
+      /* ---------- overview ---------- */
+      .ov-shell { width: min(1080px, 100%); margin: 0 auto; }
+      .ov-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 28px; margin-bottom: 24px; }
+      .ov-kicker { margin: 0 0 5px; color: var(--accent); font-size: 10.5px; font-weight: 700;
+        letter-spacing: 1.1px; text-transform: uppercase; }
+      .ov-hero h1 { margin: 0; font-size: clamp(25px, 3vw, 36px); line-height: 1.16; letter-spacing: -.8px; }
+      .ov-lede { max-width: 680px; margin: 9px 0 0; color: var(--text-2); font-size: 13.5px; }
+      .ov-actions { display: flex; gap: 8px; flex: none; }
+      .ov-btn { border: 1px solid var(--line-2); border-radius: 8px; padding: 8px 12px; color: var(--text-2); white-space: nowrap; }
+      .ov-btn:hover { border-color: var(--accent); color: var(--text); background: var(--accent-soft); }
+      .ov-btn.primary { border-color: transparent; background: var(--accent); color: #fff; font-weight: 650; }
+      .ov-btn.primary:hover { filter: brightness(1.08); }
+      .ov-facts { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px; margin-bottom: 12px; }
+      .ov-fact, .ov-card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+      .ov-fact { padding: 16px 17px; min-height: 104px; }
+      .ov-fact strong { display: block; font-size: 25px; line-height: 1.1; font-weight: 670; letter-spacing: -.4px; }
+      .ov-fact .label { display: block; margin-top: 5px; color: var(--text); font-size: 12px; font-weight: 600; }
+      .ov-fact small { display: block; margin-top: 4px; color: var(--text-3); font-size: 10.5px; }
+      .ov-grid { display: grid; grid-template-columns: minmax(0,1.25fr) minmax(300px,.75fr); gap: 12px; align-items: start; }
+      .ov-stack { display: grid; gap: 12px; }
+      .ov-card { padding: 18px; }
+      .ov-card h2 { margin: 0; font-size: 13px; letter-spacing: -.1px; }
+      .ov-card .intro { margin: 4px 0 14px; color: var(--text-2); font-size: 11.5px; }
+      .ov-risk-list { display: grid; gap: 6px; }
+      .ov-risk { display: grid; grid-template-columns: 26px minmax(0,1fr) auto auto; gap: 10px; align-items: center;
+        width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; text-align: left; }
+      .ov-risk:hover { border-color: var(--accent); background: var(--accent-soft); }
+      .ov-risk .ord { color: var(--text-3); font: 10.5px var(--mono); }
+      .ov-risk .name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+      .ov-risk .why { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: 10.5px; }
+      .ov-risk .rank { color: var(--text-2); font-size: 10.5px; white-space: nowrap; }
+      .ov-risk .go { color: var(--accent); font-size: 11px; font-weight: 650; white-space: nowrap; }
+      .ov-empty { padding: 14px; border: 1px dashed var(--line-2); border-radius: 9px; color: var(--text-2); font-size: 12px; }
+      .ov-evidence-row { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 12px; padding: 7px 0;
+        border-top: 1px solid var(--line); font-size: 11.5px; }
+      .ov-evidence-row:first-child { border-top: none; }
+      .ov-evidence-row .kind { color: var(--text); font-weight: 600; }
+      .ov-evidence-row .counts { color: var(--text-2); }
+      .ov-evidence-row .counts b { color: var(--text); font-weight: 620; }
+      .ov-cycle-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+      .ov-cycle { padding: 11px; border-radius: 9px; background: var(--panel-2); }
+      .ov-cycle strong { display: block; font-size: 20px; }
+      .ov-cycle span { color: var(--text-2); font-size: 10.5px; }
+      .ov-cycle-note { margin: 10px 0 0; color: var(--text-3); font-size: 10.5px; }
+      .ov-gap { border-color: rgba(240,162,58,.28); background: linear-gradient(135deg, var(--panel), var(--untested-bg)); }
+      .ov-gap p { margin: 7px 0 0; color: var(--text-2); font-size: 11.5px; }
+      .ov-gap b { color: var(--untested); }
+      .ov-gap.has-data { border-color: rgba(73,179,194,.28); background: linear-gradient(135deg, var(--panel), var(--tested-bg)); }
+      .ov-flow-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      .ov-flow-head .chip { flex: none; }
+      .ov-gap .ov-btn { margin-top: 12px; background: var(--panel); }
+
+      /* ---------- flows ---------- */
+      .flow-shell { width: min(1120px, 100%); margin: 0 auto; }
+      .flow-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 18px; }
+      .flow-kicker { margin: 0 0 5px; color: var(--accent); font-size: 10.5px; font-weight: 700; letter-spacing: 1.1px; text-transform: uppercase; }
+      .flow-hero h1 { margin: 0; font-size: clamp(24px, 3vw, 34px); line-height: 1.16; letter-spacing: -.7px; }
+      .flow-hero p { max-width: 700px; margin: 8px 0 0; color: var(--text-2); font-size: 13px; }
+      .flow-built { color: var(--text-3); font: 10.5px var(--mono); white-space: nowrap; }
+      .flow-banner { margin-bottom: 12px; padding: 11px 13px; border: 1px solid var(--line-2); border-radius: 10px; color: var(--text-2); font-size: 11.5px; }
+      .flow-banner.available { border-color: rgba(73,179,194,.3); background: var(--tested-bg); color: var(--tested); }
+      .flow-banner.unavailable { border-color: rgba(240,162,58,.3); background: var(--untested-bg); color: var(--untested); }
+      .flow-grid { display: grid; grid-template-columns: minmax(0,1.35fr) minmax(320px,.65fr); gap: 12px; align-items: start; }
+      .flow-stack { display: grid; gap: 12px; }
+      .flow-card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+      .flow-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+      .flow-card h2 { margin: 0; font-size: 13px; }
+      .flow-card .intro { margin: 4px 0 13px; color: var(--text-2); font-size: 11.5px; }
+      .flow-count { color: var(--text-3); font: 10.5px var(--mono); }
+      .flow-list { display: grid; gap: 8px; }
+      .flow-kind-group + .flow-kind-group { margin-top: 17px; padding-top: 16px; border-top: 1px solid var(--line); }
+      .flow-kind-group h3 { display: flex; justify-content: space-between; gap: 12px; margin: 0 0 8px; font-size: 11.5px; }
+      .flow-kind-group h3 span { color: var(--text-3); font: 10px var(--mono); }
+      .flow-kind-group .flow-trigger + .flow-trigger { margin-top: 6px; }
+      details.flow-more { margin-top: 7px; }
+      details.flow-more > summary { cursor: pointer; color: var(--accent); font-size: 10.5px; list-style-position: inside; }
+      details.flow-more[open] > summary { margin-bottom: 7px; }
+      .flow-trigger { border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+      details.flow-trigger { padding: 0; }
+      details.flow-trigger > summary { padding: 11px 12px; cursor: pointer; list-style-position: inside; }
+      details.flow-trigger[open] > summary { border-bottom: 1px solid var(--line); }
+      details.flow-trigger > .flow-facts, details.flow-trigger > .flow-target-row { margin-left: 12px; margin-right: 12px; }
+      details.flow-trigger > .flow-target-row { margin-bottom: 11px; }
+      .flow-trigger-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+      .flow-trigger .name { display: block; color: var(--text); font-size: 13px; font-weight: 650; }
+      .flow-trigger .target { display: block; margin-top: 2px; color: var(--text-3); font: 10.5px var(--mono); word-break: break-all; }
+      .flow-badges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+      .flow-chip { display: inline-flex; align-items: center; border-radius: 20px; padding: 2px 7px; font-size: 9.5px; font-weight: 700; letter-spacing: .35px; text-transform: uppercase; }
+      .flow-chip.kind { background: var(--panel-3); color: var(--text-2); }
+      .flow-chip.exact, .flow-chip.observed, .flow-chip.scanned, .flow-chip.fresh { background: var(--tested-bg); color: var(--tested); }
+      .flow-chip.declared { background: var(--accent-soft); color: var(--accent); }
+      .flow-chip.inferred, .flow-chip.partial, .flow-chip.stale { background: var(--untested-bg); color: var(--untested); }
+      .flow-chip.unknown, .flow-chip.unavailable { background: var(--panel-3); color: var(--text-3); }
+      .flow-facts { display: grid; gap: 5px; margin-top: 10px; }
+      .flow-fact { padding-top: 7px; border-top: 1px solid var(--line); color: var(--text-2); font-size: 10.5px; }
+      .flow-fact .src { display: block; margin-top: 2px; color: var(--text-3); font: 9.5px var(--mono); word-break: break-all; }
+      .flow-target-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
+      .flow-target-row .state { color: var(--text-3); font-size: 10.5px; }
+      .flow-target-row .state.gap { color: var(--untested); }
+      .flow-focus { border: 1px solid var(--line-2); border-radius: 7px; padding: 5px 9px; color: var(--accent); font-size: 10.5px; }
+      .flow-focus:hover { border-color: var(--accent); background: var(--accent-soft); }
+      .flow-coverage { display: grid; }
+      .flow-coverage-row { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: start; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+      .flow-coverage-row:first-child { border-top: none; }
+      .flow-coverage-row .label { color: var(--text); font-size: 11.5px; }
+      .flow-coverage-row .reason { display: block; margin-top: 2px; color: var(--text-3); font-size: 9.5px; }
+      .flow-status-list { display: grid; gap: 8px; }
+      .flow-status { padding: 10px; border-radius: 9px; background: var(--panel-2); }
+      .flow-status .top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+      .flow-status .label { color: var(--text); font-weight: 600; font-size: 11.5px; }
+      .flow-status p { margin: 6px 0 0; color: var(--text-3); font-size: 10.5px; }
+      .flow-story { margin-top: 9px; padding: 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+      .flow-story-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+      .flow-story-head b { color: var(--text); font-size: 11.5px; }
+      .flow-story-head .meta { display: block; margin-top: 2px; color: var(--text-3); font: 9.5px var(--mono); }
+      .flow-boundary { display: grid; grid-template-columns: 44px minmax(0,1fr); gap: 8px; margin-top: 9px; align-items: start; }
+      .flow-boundary > span { color: var(--text-3); font-size: 9px; font-weight: 700; letter-spacing: .55px; text-transform: uppercase; }
+      .flow-boundary b { color: var(--text-2); font-size: 10.5px; font-weight: 600; overflow-wrap: anywhere; }
+      .flow-path { display: grid; gap: 5px; margin: 8px 0 8px 15px; padding-left: 11px; border-left: 1px solid var(--line-2); }
+      .flow-path-step { display: grid; grid-template-columns: 22px minmax(0,1fr) auto; gap: 7px; align-items: center; min-width: 0; }
+      .flow-step-index { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--panel-3); color: var(--text-3); font: 8.5px var(--mono); }
+      .flow-step-copy { min-width: 0; }
+      .flow-step-copy strong { display: block; color: var(--text-2); font-size: 10.5px; font-weight: 600; }
+      .flow-step-copy small { display: block; margin-top: 1px; color: var(--text-3); font: 9px var(--mono); overflow-wrap: anywhere; }
+      .flow-story-more { margin: 5px 0 0 29px; color: var(--text-3); font-size: 9.5px; }
+      .flow-gaps { display: grid; gap: 7px; }
+      .flow-gap { padding: 9px 10px; border-left: 2px solid var(--untested); border-radius: 0 8px 8px 0; background: var(--panel-2); }
+      .flow-gap .kind { color: var(--untested); font-size: 10px; font-weight: 700; text-transform: uppercase; }
+      .flow-gap p { margin: 4px 0 0; color: var(--text-2); font-size: 10.5px; }
+      .flow-gap .src { display: block; margin-top: 4px; color: var(--text-3); font: 9.5px var(--mono); word-break: break-all; }
+
+      /* ---------- human-scale project, risk and dependency views ---------- */
+      .project-shell, .human-shell { width: min(1180px, 100%); margin: 0 auto; }
+      .project-hero, .human-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 28px; margin-bottom: 22px; }
+      .project-hero h1, .human-hero h1 { margin: 0; font-size: clamp(26px, 3vw, 38px); line-height: 1.14; letter-spacing: -.8px; }
+      .project-lede, .human-hero p { max-width: 760px; margin: 9px 0 0; color: var(--text-2); font-size: 13.5px; }
+      .project-fresh { flex: none; color: var(--text-2); font-size: 11.5px; text-align: right; }
+      .project-section, .project-details, .project-coverage { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+      .project-section { padding: 19px; }
+      .section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 14px; }
+      .section-head h2, .project-detail-grid h2 { margin: 0; font-size: 14px; letter-spacing: -.1px; }
+      .section-head p, .project-detail-grid .intro { margin: 4px 0 0; color: var(--text-2); font-size: 11.5px; }
+      .project-story-section { margin-bottom: 12px; }
+      .project-story { display: grid; grid-template-columns: minmax(0,1fr) 104px minmax(0,1.15fr) 104px minmax(0,1fr); align-items: stretch; gap: 10px; }
+      .story-lane { min-width: 0; }
+      .story-label { display: block; margin-bottom: 7px; color: var(--text-3); font-size: 10px; font-weight: 700; letter-spacing: .9px; text-transform: uppercase; }
+      .story-item { min-height: 58px; padding: 10px 11px; border-radius: 9px; background: var(--panel-2); }
+      .story-item + .story-item { margin-top: 6px; }
+      .story-item strong { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .story-item small { display: block; margin-top: 3px; color: var(--text-2); font: 10.5px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .story-item .story-status { display: block; margin-top: 4px; color: var(--text-3); font-size: 10.5px; }
+      .story-item.unknown { border: 1px dashed var(--line-2); background: transparent; color: var(--text-2); }
+      .story-seam { align-self: center; text-align: center; color: var(--text-3); font-size: 9.5px; line-height: 1.35; }
+      .story-seam::before { content: ''; display: block; border-top: 1px dashed var(--line-2); margin-bottom: 6px; }
+      .story-seam.connected { color: var(--tested); }
+      .story-seam.connected::before { border-top-style: solid; border-color: var(--tested); }
+      .project-knowledge { margin-top: 13px; padding-top: 11px; border-top: 1px solid var(--line); color: var(--text-2); font-size: 11px; }
+      .project-grid { display: grid; grid-template-columns: minmax(0,1.05fr) minmax(0,.95fr); gap: 12px; margin-bottom: 12px; align-items: start; }
+      .area-preview { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; }
+      .area-preview-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; padding: 9px 10px; background: var(--panel-2); border-radius: 8px; }
+      .area-preview-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; }
+      .area-preview-row span { flex: none; color: var(--text-2); font-size: 10px; }
+      .project-coverage { padding: 15px 17px; margin-bottom: 12px; }
+      .project-coverage h2 { margin: 0; font-size: 13px; }
+      .project-coverage p { margin: 6px 0 0; color: var(--text-2); font-size: 11.5px; }
+      .project-details { padding: 0 18px 18px; }
+      .project-details summary { cursor: pointer; padding: 14px 0; color: var(--text-2); font-size: 11.5px; }
+      .project-details .ov-facts { margin-top: 2px; }
+      .project-detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+      .risk-layout { display: grid; grid-template-columns: minmax(0,1.25fr) minmax(320px,.75fr); gap: 12px; align-items: start; }
+      .risk-rows { display: grid; }
+      .risk-group + .risk-group { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+      .risk-group h3 { margin: 0 7px 5px; color: var(--text-2); font-size: 10.5px; letter-spacing: .8px; text-transform: uppercase; }
+      .risk-row { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 14px; align-items: center; width: 100%; padding: 11px 7px; border-top: 1px solid var(--line); text-align: left; }
+      .risk-row:first-child { border-top: none; }
+      .risk-row:hover { background: var(--accent-soft); }
+      .risk-row strong { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .risk-row small { display: block; color: var(--text-3); font: 10.5px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .risk-cause { color: var(--text-2); font-size: 10.5px; text-align: right; }
+      .risk-impact { color: var(--untested); font-size: 10.5px; font-weight: 650; white-space: nowrap; }
+      .risk-areas { display: grid; }
+      .risk-area { padding: 10px 0; border-top: 1px solid var(--line); }
+      .risk-area:first-child { border-top: none; }
+      .risk-area-head { display: flex; justify-content: space-between; gap: 12px; font-size: 11.5px; }
+      .risk-area-head span { color: var(--text-2); font-size: 10px; }
+      .risk-bar { height: 5px; margin-top: 7px; border-radius: 4px; background: var(--untested-bg); overflow: hidden; }
+      .risk-bar span { display: block; height: 100%; background: var(--tested); }
+      .dependency-layout { display: grid; grid-template-columns: minmax(190px,230px) minmax(0,1fr); gap: 12px; align-items: start; }
+      .area-nav, .dependency-focus { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+      .area-nav { padding: 14px 10px; }
+      .area-nav > .story-label { padding: 0 6px; }
+      .area-nav button { display: flex; justify-content: space-between; gap: 10px; width: 100%; padding: 8px 9px; border-radius: 7px; color: var(--text-2); text-align: left; }
+      .area-nav button:hover { background: var(--accent-soft); color: var(--text); }
+      .area-nav button.active { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
+      .area-nav button span { color: var(--text-3); font-size: 10px; }
+      .area-more { margin: 8px 5px 0; padding-top: 8px; border-top: 1px solid var(--line); }
+      .area-more summary { cursor: pointer; color: var(--text-2); font-size: 10.5px; }
+      .area-more > div { margin-top: 6px; }
+      .dependency-focus { padding: 20px; }
+      .dependency-focus header h2 { margin: 0; font-size: 20px; }
+      .dependency-focus header p { margin: 5px 0 0; color: var(--text-2); font-size: 11.5px; }
+      .dependency-slice { display: grid; grid-template-columns: minmax(0,1fr) minmax(220px,.9fr) minmax(0,1fr); gap: 16px; align-items: center; margin: 24px 0; }
+      .relation-column { min-width: 0; }
+      .relation-row { display: block; width: 100%; padding: 9px 10px; border-radius: 8px; background: var(--panel-2); text-align: left; }
+      .relation-row + .relation-row { margin-top: 6px; }
+      .relation-row:hover { background: var(--accent-soft); }
+      .relation-row strong { display: block; font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .relation-row span { display: block; margin-top: 2px; color: var(--text-2); font-size: 10.5px; }
+      .selected-area { padding: 19px 16px; border: 1px solid var(--accent); border-radius: 11px; text-align: center; }
+      .selected-area strong { display: block; font-size: 14px; }
+      .selected-area span { display: block; margin-top: 5px; color: var(--text-2); font-size: 10.5px; }
+      .relation-empty { padding: 10px; border: 1px dashed var(--line-2); border-radius: 8px; color: var(--text-3); font-size: 10.5px; }
+      .area-files-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+      .area-files-head h3 { margin: 0; font-size: 12px; }
+      .area-files-head span { color: var(--text-3); font-size: 10px; }
+      .area-files { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 4px 12px; margin-top: 9px; }
+      .area-file { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px; width: 100%; padding: 7px 8px; border-radius: 7px; text-align: left; }
+      .area-file:hover { background: var(--accent-soft); }
+      .area-file .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 10.5px var(--mono); }
+      .area-file .meta { color: var(--text-3); font-size: 10px; white-space: nowrap; }
+      @media (max-width: 980px) {
+        .ov-hero { align-items: flex-start; flex-direction: column; }
+        .ov-facts { grid-template-columns: repeat(2, minmax(0,1fr)); }
+        .ov-grid { grid-template-columns: 1fr; }
+        .flow-hero { align-items: flex-start; flex-direction: column; }
+        .flow-grid { grid-template-columns: 1fr; }
+        .project-hero, .human-hero { align-items: flex-start; flex-direction: column; }
+        .project-story { grid-template-columns: 1fr; }
+        .story-seam { padding: 2px 0; }
+        .story-seam::before { width: 1px; height: 20px; border-top: none; border-left: 1px dashed var(--line-2); margin: 0 auto 4px; }
+        .project-grid, .risk-layout { grid-template-columns: 1fr; }
+        .dependency-layout { grid-template-columns: 1fr; }
+        .dependency-focus { order: -1; }
+        .area-nav #areaNav { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+        .area-more { grid-column: 1 / -1; }
+        .area-more > div { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+      }
+      @media (max-width: 720px) {
+        #topbar { flex-wrap: wrap; padding: 9px 12px; gap: 8px; }
+        #homeBrand { order: 1; }
+        #railfoot { order: 1; margin-left: auto; }
+        #lens { order: 2; width: 100%; flex-wrap: wrap; }
+        #lens button { flex: 1 1 calc(50% - 2px); padding: 5px 6px; }
+        #crumb { display: none; }
+        #searchwrap { order: 3; width: 100%; }
+        #overview, #flows, #risk, #dependencies { padding: 24px 14px 36px; }
+        .project-fresh { text-align: left; }
+        .section-head { flex-direction: column; }
+        .section-head .ov-btn { align-self: flex-start; }
+        .ov-risk { grid-template-columns: 24px minmax(0,1fr); align-items: start; }
+        .ov-risk .ord { grid-row: 1 / span 3; }
+        .ov-risk .rank, .ov-risk .go { grid-column: 2; justify-self: start; white-space: normal; }
+        .risk-row { grid-template-columns: minmax(0,1fr); gap: 4px; }
+        .risk-row strong, .risk-row small { white-space: normal; overflow-wrap: anywhere; }
+        .risk-cause, .risk-impact { text-align: left; white-space: normal; }
+        .area-preview, .area-files, .project-detail-grid { grid-template-columns: 1fr; }
+        .area-file { grid-template-columns: minmax(0,1fr); gap: 2px; }
+        .area-file .path, .area-file .meta { white-space: normal; overflow-wrap: anywhere; }
+        .dependency-slice { grid-template-columns: 1fr; }
+        .selected-area { order: -1; }
+        .area-nav #areaNav { grid-template-columns: 1fr; }
+        .area-more > div { grid-template-columns: 1fr; }
+        .flow-story-head { flex-direction: column; }
+        .flow-path-step { grid-template-columns: 22px minmax(0,1fr); }
+        .flow-path-step .flow-focus { grid-column: 2; justify-self: start; }
+        body[data-mode="focus"] #app { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(440px,56vh) auto; height: 100vh; overflow-y: auto; }
+        body[data-mode="focus"] #rail { display: none; }
+        body[data-mode="focus"] #main { grid-column: 1; grid-row: 1; min-height: 440px; }
+        body[data-mode="focus"] #detail { display: block; grid-column: 1; grid-row: 2; border-top: 1px solid var(--line); border-left: none; overflow: visible; }
+        body[data-mode="focus"] #detail .inner { width: auto; }
+      }
 
       /* ---------- detail panel ---------- */
       #detail { background: var(--panel); border-left: 1px solid var(--line); overflow: hidden auto; min-width: 0; }
@@ -187,7 +488,7 @@
       #ego .pill.ghost rect { fill: none; stroke: var(--line-2); stroke-dasharray: 4 4; }
     </style>
   </head>
-  <body data-mode="map">
+  <body data-mode="overview">
     <div id="app">
       <aside id="rail">
         <section>
@@ -195,9 +496,9 @@
           <div id="fresh"><span class="dot"></span><span id="freshtext"></span></div>
           <div id="buildmeta" class="num"></div>
         </section>
-        <section>
+        <section id="risksec">
           <div class="bignum num risky" id="untestedN"></div>
-          <div class="statlabel">untested exports</div>
+          <div class="statlabel">exported functions without symbol tests</div>
           <div class="statsub num" id="untestedSub"></div>
         </section>
         <section>
@@ -215,28 +516,177 @@
           <div class="lg"><span class="sw" style="background:var(--untested-bg);border:1px solid var(--untested)"></span> untested <span style="color:var(--untested);font-weight:700">◤</span></div>
           <div class="lg"><span class="sw" style="background:transparent"></span> size = blast rank</div>
         </section>
-        <div id="railfoot">
-          <button class="ghostbtn" id="themeBtn" aria-label="toggle theme"></button>
-          <button class="ghostbtn" id="helpBtn" aria-label="help">?</button>
-        </div>
       </aside>
 
       <div id="main">
         <div id="topbar">
-          <div id="lens" role="tablist">
-            <button data-lens="map" role="tab">Map</button>
-            <button data-lens="wiring" role="tab">Wiring</button>
+          <button id="homeBrand" aria-label="Open project overview">webway</button>
+          <div id="lens" role="tablist" aria-label="Viewer sections">
+            <button id="tabOverview" data-lens="overview" role="tab" aria-controls="overview">Project</button>
+            <button id="tabFlows" data-lens="flows" role="tab" aria-controls="flows">Entry points</button>
+            <button id="tabRisk" data-lens="risk" role="tab" aria-controls="risk">Change risk</button>
+            <button id="tabDependencies" data-lens="dependencies" role="tab" aria-controls="dependencies">Dependencies</button>
           </div>
           <div id="crumb"></div>
           <div id="searchwrap">
-            <input id="search" placeholder="jump to a file or symbol…" autocomplete="off" spellcheck="false" />
+            <input id="search" aria-label="Jump to a file or symbol" placeholder="jump to a file or symbol…" autocomplete="off" spellcheck="false" />
             <span id="searchkey">/</span>
             <div id="searchlist" role="listbox"></div>
           </div>
+          <div id="railfoot">
+            <button class="ghostbtn" id="themeBtn" aria-label="toggle theme"></button>
+            <button class="ghostbtn" id="helpBtn" aria-label="help">?</button>
+          </div>
         </div>
         <div id="stage">
-          <canvas id="tm"></canvas>
-          <canvas id="wire" aria-label="import wiring diagram"></canvas>
+          <section id="overview" role="tabpanel" aria-labelledby="tabOverview">
+            <div class="project-shell" id="projectOverview">
+              <header class="project-hero">
+                <div>
+                  <p class="ov-kicker">Current project snapshot</p>
+                  <h1 id="projectTitle"></h1>
+                  <p class="project-lede" id="projectShape"></p>
+                </div>
+                <div class="project-fresh" id="projectFresh"></div>
+              </header>
+
+              <section class="project-section project-story-section" aria-labelledby="projectStoryTitle">
+                <div class="section-head">
+                  <div><h2 id="projectStoryTitle">What Webway knows about this project</h2><p>Every claim carries an evidence class. Runtime facts and static code structure stay separate; missing adapters remain explicit.</p></div>
+                  <button class="ov-btn" data-overview-lens="flows">Inspect entry evidence</button>
+                </div>
+                <div class="project-story" id="projectArchitecture">
+                  <div class="story-lane"><span class="story-label">Known entry points</span><div id="projectEntries"></div></div>
+                  <div class="story-seam" id="projectEntrySeam"></div>
+                  <div class="story-lane"><span class="story-label">Static code areas</span><div id="projectAreaPreview"></div></div>
+                  <div class="story-seam" id="projectEffectSeam"></div>
+                  <div class="story-lane"><span class="story-label">Effects and outputs</span><div id="projectEffects"></div></div>
+                </div>
+                <div class="project-knowledge" id="projectKnowledge"></div>
+              </section>
+
+              <div class="project-grid">
+                <section class="project-section" aria-labelledby="projectAreasTitle">
+                  <div class="section-head">
+                    <div><h2 id="projectAreasTitle">How the code is divided</h2><p>Areas are actual paths. Select one to see only the imports touching it.</p></div>
+                    <button class="ov-btn primary" data-overview-lens="dependencies">Explore dependencies</button>
+                  </div>
+                  <div class="area-preview" id="projectAreas"></div>
+                </section>
+                <section class="project-section" aria-labelledby="ovRiskTitle">
+                  <div class="section-head">
+                    <div><h2 id="ovRiskTitle">Before changing code</h2><p class="intro" id="ovRiskIntro"></p></div>
+                    <button class="ov-btn" data-overview-lens="risk">See change risks</button>
+                  </div>
+                  <div class="ov-risk-list" id="ovRisks"></div>
+                </section>
+              </div>
+
+              <section class="ov-gap project-coverage" aria-labelledby="ovGapTitle">
+                <div class="ov-flow-head"><h2 id="ovGapTitle">Analysis boundary</h2><span class="chip note" id="ovFlowBadge"></span></div>
+                <p id="ovFlowSummary"></p>
+              </section>
+
+              <details class="project-details">
+                <summary>Technical snapshot details</summary>
+                <div class="ov-facts" aria-label="Graph snapshot">
+                  <div class="ov-fact"><strong class="num" id="ovFiles"></strong><span class="label">files</span><small>source and test files</small></div>
+                  <div class="ov-fact"><strong class="num" id="ovSymbols"></strong><span class="label">symbols</span><small id="ovSymbolNote"></small></div>
+                  <div class="ov-fact"><strong class="num" id="ovEvidence"></strong><span class="label">edge facts</span><small id="ovEvidenceNote"></small></div>
+                  <div class="ov-fact"><strong class="num" id="ovUntested"></strong><span class="label">functions without symbol tests</span><small id="ovUntestedNote"></small></div>
+                </div>
+                <div class="project-detail-grid">
+                  <section><h2 id="ovEdgeTitle">Edge evidence</h2><p class="intro" id="ovEdgeIntro"></p><div id="ovEdgeKinds"></div></section>
+                  <section><h2 id="ovCycleTitle">Dependency cycles</h2><div class="ov-cycle-pair"><div class="ov-cycle"><strong class="num" id="ovRuntimeCycles"></strong><span>runtime</span></div><div class="ov-cycle"><strong class="num" id="ovTypeCycles"></strong><span>type-only closed</span></div></div><p class="ov-cycle-note" id="ovCycleNote"></p></section>
+                </div>
+              </details>
+            </div>
+          </section>
+          <section id="flows" role="tabpanel" aria-labelledby="tabFlows">
+            <div class="flow-shell">
+              <header class="flow-hero">
+                <div>
+                  <p class="flow-kicker">Flow Atlas · evidence-backed only</p>
+                  <h1>Known ways work enters the project</h1>
+                  <p>Entries are grouped by kind and collapsed to readable rows. Expand one for its evidence; structural imports are never relabeled as execution.</p>
+                </div>
+                <div class="flow-built" id="flowBuilt"></div>
+              </header>
+              <div class="flow-banner" id="flowAvailability" role="status"></div>
+              <div class="flow-grid">
+                <div class="flow-stack">
+                  <section class="flow-card" aria-labelledby="flowTriggerTitle">
+                    <div class="flow-card-head"><h2 id="flowTriggerTitle">Known entry triggers</h2><span class="flow-count" id="flowTriggerCount"></span></div>
+                    <p class="intro">Each entry below is backed by emitted facts and keeps its evidence class and source.</p>
+                    <div class="flow-list" id="flowTriggers"></div>
+                  </section>
+                  <section class="flow-card" aria-labelledby="flowStatusTitle">
+                    <div class="flow-card-head"><h2 id="flowStatusTitle">Effects and end-to-end status</h2></div>
+                    <p class="intro">An entry alone is not a complete flow. Effects and terminal paths require their own adapters and evidence.</p>
+                    <div class="flow-status-list" id="flowStatuses"></div>
+                  </section>
+                </div>
+                <div class="flow-stack">
+                  <section class="flow-card" aria-labelledby="flowCoverageTitle">
+                    <div class="flow-card-head"><h2 id="flowCoverageTitle">Adapter coverage</h2></div>
+                    <p class="intro">Unavailable means the concept was not scanned; it never means zero exists.</p>
+                    <div class="flow-coverage" id="flowCoverage"></div>
+                  </section>
+                  <section class="flow-card" aria-labelledby="flowGapTitle">
+                    <div class="flow-card-head"><h2 id="flowGapTitle">Explicit gaps</h2><span class="flow-count" id="flowGapCount"></span></div>
+                    <p class="intro">Reported boundaries that adapters could not resolve or did not support.</p>
+                    <div class="flow-gaps" id="flowGaps"></div>
+                  </section>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section id="risk" role="tabpanel" aria-labelledby="tabRisk">
+            <div class="human-shell">
+              <header class="human-hero">
+                <div><p class="ov-kicker">Change risk · ranked evidence</p><h1>Where a change deserves extra care</h1><p id="riskSummary"></p></div>
+                <button class="ov-btn" data-expert="map">Open raw file heatmap</button>
+              </header>
+              <div class="risk-layout">
+                <section class="project-section" aria-labelledby="riskFilesTitle">
+                  <div class="section-head"><div><h2 id="riskFilesTitle">Start with these files</h2><p>Application and tooling concerns are kept separate, then ranked by direct dependent files and missing symbol-level tests.</p></div></div>
+                  <div class="risk-rows" id="riskRows"></div>
+                </section>
+                <section class="project-section" aria-labelledby="riskAreasTitle">
+                  <div class="section-head"><div><h2 id="riskAreasTitle">Test evidence by application area</h2><p>“Reached” means a test edge exists; it is not line coverage. Benchmarks and tooling are not mixed into this summary.</p></div></div>
+                  <div class="risk-areas" id="riskAreas"></div>
+                  <div class="project-knowledge" id="riskScopeNote"></div>
+                </section>
+              </div>
+            </div>
+          </section>
+          <section id="dependencies" role="tabpanel" aria-labelledby="tabDependencies">
+            <div class="human-shell">
+              <header class="human-hero">
+                <div><p class="ov-kicker">Static architecture · import relationships</p><h1>Follow one code area at a time</h1><p>A → B means files in A import files in B. Select an area to remove unrelated connections.</p></div>
+                <button class="ov-btn" data-expert="wiring">Open all file connections</button>
+              </header>
+              <div class="dependency-layout" id="dependencySummary">
+                <nav class="area-nav" aria-label="Code areas"><span class="story-label">Code areas</span><div id="areaNav"></div></nav>
+                <section class="dependency-focus" aria-live="polite">
+                  <header><div><span class="story-label">Selected area</span><h2 id="areaTitle"></h2><p id="areaSummary"></p></div></header>
+                  <div class="dependency-slice" id="projectDependencySlice">
+                    <div class="relation-column"><span class="story-label">Used by</span><div id="areaUsedBy"></div></div>
+                    <div class="selected-area" id="areaSelected"></div>
+                    <div class="relation-column"><span class="story-label">Depends on</span><div id="areaDependsOn"></div></div>
+                  </div>
+                  <div class="area-files-head"><h3>Files in this area</h3><span id="areaFileCount"></span></div>
+                  <div class="area-files" id="areaFiles"></div>
+                </section>
+              </div>
+            </div>
+          </section>
+          <div id="expertbar">
+            <div><strong id="expertTitle"></strong><span id="expertDescription"></span></div>
+            <button class="ov-btn" id="expertBack"></button>
+          </div>
+          <canvas id="tm" role="img" aria-label="Raw file risk heatmap"></canvas>
+          <canvas id="wire" role="img" aria-label="Raw all-file import wiring diagram"></canvas>
           <svg id="ego" role="img" aria-label="dependency focus diagram"></svg>
           <div id="hovercard"></div>
         </div>
@@ -248,7 +698,9 @@
     <div id="overlay" role="dialog" aria-modal="true"><div class="card" id="overlayCard"></div></div>
 
     <script id="graph-data" type="application/json">/*__GRAPH_DATA__*/</script>
+    <script id="flow-data" type="application/json">/*__FLOW_DATA__*/</script>
     <script>/*__GRAPH_CORE__*/</script>
+    <script>/*__PROJECT_VIEW__*/</script>
     <script>
       'use strict'
       const GRAPH = JSON.parse(document.getElementById('graph-data').textContent)
@@ -260,6 +712,14 @@
       const esc = (s) => String(s).split('&').join('&amp;').split('<').join('&lt;').split('>').join('&gt;').split('"').join('&quot;').split("'").join('&#39;')
       const $ = (id) => document.getElementById(id)
       const fmt = (n) => (typeof n === 'number' ? n.toLocaleString('en-US') : String(n))
+      const flowRecord = (value) => !!value && typeof value === 'object' && !Array.isArray(value)
+      const FLOW_ATLAS = (() => {
+        try {
+          const raw = JSON.parse($('flow-data').textContent)
+          return flowRecord(raw) && raw.schemaVersion === 1 ? raw : null
+        } catch { return null }
+      })()
+      const PROJECT = buildProjectViewModel(GRAPH, FLOW_ATLAS)
 
       const REPO = ((META.root || '') + '').split('/').filter(Boolean).pop() || 'project'
       document.title = 'webway · ' + REPO
@@ -291,18 +751,531 @@
       $('fresh').querySelector('.dot').style.background = age.tone
       $('freshtext').textContent = 'built ' + age.label
       $('fresh').title = 'Snapshot age. Only the CLI gate knows true staleness — `webway reconcile` refreshes.'
-      $('buildmeta').textContent = fmt(META.nodeCount) + ' nodes · ' + fmt(META.edgeCount) + ' edges · TS ' + (META.tsVersion || '?') + ' · schema v' + (META.schemaVersion || '?')
+      const EXTRACTOR = META.extractor && typeof META.extractor === 'object' ? META.extractor : {}
+      const EXTRACTOR_NAME = typeof EXTRACTOR.name === 'string' ? EXTRACTOR.name : 'unknown extractor'
+      const FILE_NODES = GRAPH.nodes.filter((n) => n.kind === 'file' || n.kind === 'test')
+      const SYMBOL_NODES = GRAPH.nodes.filter((n) => n.kind === 'function' || n.kind === 'class' || n.kind === 'const')
+      const FILE_COUNT = FILE_NODES.length
+      const SYMBOL_COUNT = SYMBOL_NODES.length
+      const EDGE_COUNT = GRAPH.edges.length
+      const NODE_COUNT = GRAPH.nodes.length
+      const SYMBOL_FACTS_KNOWN = EXTRACTOR_NAME === 'webway-ts' || SYMBOL_COUNT > 0
+      $('buildmeta').textContent = fmt(NODE_COUNT) + ' nodes · ' + fmt(EDGE_COUNT) + ' edges · ' + EXTRACTOR_NAME + ' · schema v' + (META.schemaVersion || '?')
 
-      // NB: graph-core's exports (untested, blast, ego, …) are inlined into this same scope — avoid their names
-      const unTotal = META.untestedExportedFunctions || 0
-      const unWeak = META.weaklyTestedExportedFunctions || 0
-      $('untestedN').textContent = fmt(unTotal)
-      $('untestedSub').textContent = fmt(unTotal - unWeak) + ' with no test · ' + fmt(unWeak) + ' file-incidental'
-      $('stFiles').textContent = fmt(META.fileCount)
-      $('stSyms').textContent = fmt(META.symbolCount)
-      $('stEdges').textContent = fmt(META.edgeCount)
-      const CYCLES = META.cycles || []
-      $('stCycles').textContent = fmt(CYCLES.length)
+      // NB: graph-core's exports (untested, blast, ego, …) are inlined into this same scope — avoid their names.
+      const UNTESTED_EXPORTS = GRAPH.nodes.filter((n) => n.kind === 'function' && n.exported && n.testedHow !== 'symbol')
+      const unTotal = SYMBOL_FACTS_KNOWN ? UNTESTED_EXPORTS.length : null
+      const unWeak = SYMBOL_FACTS_KNOWN ? UNTESTED_EXPORTS.filter((n) => n.testedHow === 'file').length : null
+      $('untestedN').textContent = unTotal === null ? '—' : fmt(unTotal)
+      $('untestedSub').textContent = unTotal === null
+        ? 'symbol-level test knowledge not extracted'
+        : fmt(unTotal - unWeak) + ' with no test · ' + fmt(unWeak) + ' file-incidental'
+      $('stFiles').textContent = fmt(FILE_COUNT)
+      $('stSyms').textContent = fmt(SYMBOL_COUNT)
+      $('stEdges').textContent = fmt(EDGE_COUNT)
+
+      // Same safe split as the CLI: only a full SCC sharing no member with a runtime SCC is proven type-only
+      // closed. Missing/malformed cycle data is unknown; an old unsplit graph never gets called runtime-safe.
+      const CYCLE_INFO = (() => {
+        const known = Object.prototype.hasOwnProperty.call(META, 'cycles') && Array.isArray(META.cycles)
+        const all = known ? META.cycles.filter((c) => Array.isArray(c)) : []
+        if (!known) return { known: false, split: false, all, runtime: [], typeOnlyClosed: [] }
+        if (!Array.isArray(META.runtimeCycles)) return { known: true, split: false, all, runtime: [], typeOnlyClosed: [] }
+        const runtime = META.runtimeCycles.filter((c) => Array.isArray(c))
+        const runtimeMembers = new Set()
+        for (const c of runtime) for (const id of c) runtimeMembers.add(id)
+        const typeOnlyClosed = all.filter((c) => !c.some((id) => runtimeMembers.has(id)))
+        return { known: true, split: true, all, runtime, typeOnlyClosed }
+      })()
+      const CYCLES = CYCLE_INFO.all
+      $('stCycles').textContent = CYCLE_INFO.known ? fmt(CYCLES.length) : '?'
+
+      const EDGE_EVIDENCE = new Map()
+      let exactEdges = 0, inferredEdges = 0, unlabeledEdges = 0
+      for (const edge of GRAPH.edges) {
+        const row = EDGE_EVIDENCE.get(edge.kind) || { exact: 0, inferred: 0, unlabeled: 0 }
+        if (edge.confidence === 'exact') { exactEdges++; row.exact++ }
+        else if (edge.confidence === 'inferred') { inferredEdges++; row.inferred++ }
+        else { unlabeledEdges++; row.unlabeled++ }
+        EDGE_EVIDENCE.set(edge.kind, row)
+      }
+
+      // ---------- overview facts + actions ----------
+      $('ovFiles').textContent = fmt(FILE_COUNT)
+      $('ovSymbols').textContent = fmt(SYMBOL_COUNT)
+      $('ovSymbolNote').textContent = SYMBOL_FACTS_KNOWN ? 'function, class and const nodes' : 'file-only extractor; symbol facts unavailable'
+      $('ovEvidence').textContent = fmt(EDGE_COUNT)
+      $('ovEvidenceNote').textContent = fmt(exactEdges) + ' exact · ' + fmt(inferredEdges) + ' inferred' + (unlabeledEdges ? ' · ' + fmt(unlabeledEdges) + ' unlabeled' : '')
+      $('ovUntested').textContent = unTotal === null ? '—' : fmt(unTotal)
+      $('ovUntestedNote').textContent = unTotal === null
+        ? 'not measurable without symbol facts'
+        : fmt(unTotal - unWeak) + ' no test · ' + fmt(unWeak) + ' file-incidental'
+
+      const preferredKinds = ['imports', 'uses', 'calls', 'tests', 'wires']
+      const kindRank = (kind) => { const i = preferredKinds.indexOf(kind); return i < 0 ? preferredKinds.length : i }
+      const evidenceKinds = [...EDGE_EVIDENCE.keys()].sort((a, b) => kindRank(a) - kindRank(b) || String(a).localeCompare(String(b)))
+      $('ovEdgeIntro').textContent = 'Confidence is evidence provenance, not a coverage percentage.'
+      $('ovEdgeKinds').innerHTML = evidenceKinds.length
+        ? evidenceKinds.map((kind) => {
+            const row = EDGE_EVIDENCE.get(kind)
+            return '<div class="ov-evidence-row"><span class="kind">' + esc(kind) + '</span><span class="counts"><b class="num">' + fmt(row.exact) + '</b> exact · <b class="num">' + fmt(row.inferred) + '</b> inferred'
+              + (row.unlabeled ? ' · <b class="num">' + fmt(row.unlabeled) + '</b> unlabeled' : '') + '</span></div>'
+          }).join('')
+        : '<div class="ov-empty">No dependency edges were extracted.</div>'
+
+      if (!CYCLE_INFO.known) {
+        $('ovRuntimeCycles').textContent = '?'
+        $('ovTypeCycles').textContent = '?'
+        $('ovCycleNote').textContent = 'This producer did not compute strongly connected components; absence is unknown, not zero.'
+      } else if (!CYCLE_INFO.split) {
+        $('ovRuntimeCycles').textContent = '—'
+        $('ovTypeCycles').textContent = '—'
+        $('ovCycleNote').textContent = fmt(CYCLES.length) + ' dependency cycles computed, but this snapshot does not separate runtime from type-only edges.'
+      } else {
+        $('ovRuntimeCycles').textContent = fmt(CYCLE_INFO.runtime.length)
+        $('ovTypeCycles').textContent = fmt(CYCLE_INFO.typeOnlyClosed.length)
+        $('ovCycleNote').textContent = fmt(CYCLES.length) + ' full-graph SCCs; only cycles sharing no runtime member are labeled type-only closed.'
+      }
+
+      const noun = (count, one, many) => fmt(count) + ' ' + (count === 1 ? one : many)
+      const directImpact = (file) => {
+        if (!file.directDependents) return 'no direct dependent files'
+        const inferred = Math.min(file.directDependents, file.possibleDependents || 0)
+        const exact = file.directDependents - inferred
+        if (exact && inferred) return fmt(exact) + ' exact + ' + fmt(inferred) + ' inferred direct dependent files'
+        if (inferred) return noun(inferred, 'inferred direct dependent file', 'inferred direct dependent files')
+        return noun(exact, 'exact direct dependent file', 'exact direct dependent files')
+      }
+      const applicationRisks = PROJECT.risks.filter((risk) => risk.scope === 'application')
+      const toolingRisks = PROJECT.risks.filter((risk) => risk.scope === 'tooling')
+      const overviewRisks = applicationRisks.slice(0, 3)
+      $('ovRiskIntro').textContent = SYMBOL_FACTS_KNOWN
+        ? 'Application concerns are ranked by direct dependent files, then missing symbol-level tests.'
+        : 'This producer has no symbol facts; concerns use file-level test evidence only.'
+      $('ovRisks').innerHTML = overviewRisks.length
+        ? overviewRisks.map((risk, i) => {
+            const causes = []
+            if (risk.testedHow === 'none') causes.push('no test edge reaches file')
+            if (risk.functionsWithoutSymbolTests) causes.push(noun(risk.functionsWithoutSymbolTests, 'exported function without a symbol test', 'exported functions without symbol tests'))
+            return '<button class="ov-risk" data-goto="' + esc(risk.id) + '" aria-label="Focus ' + esc(risk.file) + '">'
+              + '<span class="ord">' + String(i + 1).padStart(2, '0') + '</span><span><span class="name">' + esc(risk.name) + '</span><span class="why">' + esc(causes.join(' · ')) + '</span></span>'
+              + '<span class="rank num">' + esc(directImpact(risk)) + '</span><span class="go">Focus →</span></button>'
+          }).join('')
+        : '<div class="ov-empty">No application file-level test gaps or exported functions without symbol tests are present in this snapshot.</div>'
+
+      // ---------- project story: bounded, selection-driven and explicit about unknown runtime facts ----------
+      $('projectTitle').textContent = REPO
+      const projectAreaById = new Map(PROJECT.areas.map((area) => [area.id, area]))
+      const preferredProjectAreas = (Array.isArray(PROJECT.primaryAreaIds) ? PROJECT.primaryAreaIds : [])
+        .map((id) => projectAreaById.get(id)).filter(Boolean)
+      const primaryProjectAreas = preferredProjectAreas.length ? preferredProjectAreas : PROJECT.areas.slice(0, 16)
+      const primaryProjectAreaIds = new Set(primaryProjectAreas.map((area) => area.id))
+      const secondaryProjectAreas = PROJECT.areas.filter((area) => !primaryProjectAreaIds.has(area.id))
+      const entryKinds = [...new Set(PROJECT.entries.map((entry) => entry.kindLabel))]
+      const entryShape = PROJECT.entries.length
+        ? noun(PROJECT.entries.length, 'known entry point', 'known entry points') + (entryKinds.length ? ' (' + entryKinds.join(', ') + ')' : '')
+        : (PROJECT.knowledge.scannedKinds.length || PROJECT.knowledge.partialKinds.length
+          ? 'no entry point discovered by the adapters that ran'
+          : 'entry-point knowledge unavailable (no adapter ran)')
+      const areaShape = noun(PROJECT.summary.areas, 'structural area', 'structural areas')
+        + (secondaryProjectAreas.length ? ' (' + fmt(primaryProjectAreas.length) + ' shown initially; ' + fmt(secondaryProjectAreas.length) + ' under More areas)' : '')
+      $('projectShape').textContent = noun(PROJECT.summary.codeFiles, 'code file', 'code files') + ' across ' + areaShape + '; ' + entryShape + '.'
+      $('projectFresh').innerHTML = '<b>Built ' + esc(age.label) + '</b><br>' + esc(EXTRACTOR_NAME) + ' · graph schema v' + esc(META.schemaVersion || '?')
+
+      const entryGroups = [...PROJECT.entries.reduce((groups, entry) => {
+        const rows = groups.get(entry.kindLabel) || []
+        rows.push(entry); groups.set(entry.kindLabel, rows); return groups
+      }, new Map()).entries()]
+      $('projectEntries').innerHTML = PROJECT.entries.length
+        ? entryGroups.slice(0, 3).map(([label, entries]) => {
+            const resolved = entries.filter((entry) => entry.entryNodeId).length
+            const evidence = [...new Set(entries.flatMap((entry) => entry.evidence))]
+            return '<div class="story-item"><strong>' + fmt(entries.length) + ' ' + esc(label) + (entries.length === 1 ? '' : 's')
+              + '</strong><small>Example: ' + esc(entries[0].name) + '</small><span class="story-status">' + esc(evidence.join(' + '))
+              + ' · ' + fmt(resolved) + '/' + fmt(entries.length) + ' structural targets resolved</span></div>'
+          }).join('')
+          + (entryGroups.length > 3 ? '<div class="story-item"><strong>+' + fmt(entryGroups.length - 3) + ' more entry categories</strong></div>' : '')
+        : '<div class="story-item unknown"><strong>Entry knowledge unavailable</strong><span class="story-status">Imports are not treated as runtime entry points.</span></div>'
+
+      const resolvedEntries = PROJECT.entries.filter((entry) => entry.entryNodeId).length
+      $('projectEntrySeam').textContent = resolvedEntries
+        ? noun(resolvedEntries, 'entry target is indexed', 'entry targets are indexed') + '; not a runtime path'
+        : 'runtime connection not mapped'
+      $('projectEntrySeam').classList.toggle('connected', resolvedEntries > 0)
+
+      $('projectAreaPreview').innerHTML = primaryProjectAreas.length
+        ? primaryProjectAreas.slice(0, 3).map((area) => '<div class="story-item"><strong>' + esc(area.name) + '</strong><small>'
+          + noun(area.fileCount, 'file', 'files') + ' · ' + noun(area.internalImports, 'internal import', 'internal imports')
+          + '</small><span class="story-status">' + (area.entryCount ? noun(area.entryCount, 'known entry', 'known entries') + ' · ' : '')
+          + noun(area.dependsOn.length, 'area dependency', 'area dependencies') + ' · used by '
+          + fmt(area.usedBy.length) + ' area' + (area.usedBy.length === 1 ? '' : 's') + '</span></div>').join('')
+          + (PROJECT.areas.length > 3 ? '<div class="story-item"><strong>+' + fmt(PROJECT.areas.length - 3) + ' more areas</strong><span class="story-status">Open Dependencies to inspect one at a time.</span></div>' : '')
+        : '<div class="story-item unknown"><strong>No code areas extracted</strong></div>'
+
+      $('projectEffects').innerHTML = PROJECT.effects.length
+        ? PROJECT.effects.slice(0, 3).map((effect) => '<div class="story-item"><strong>' + esc(effect.name || effect.id || 'Effect')
+          + '</strong><span class="story-status">' + esc(String(effect.kind || 'effect').split('_').join(' ')) + '</span></div>').join('')
+        : '<div class="story-item unknown"><strong>Effects not mapped</strong><span class="story-status">No effect adapter supplied evidence; this does not mean the project has no outputs.</span></div>'
+      $('projectEffectSeam').textContent = PROJECT.flows.length
+        ? noun(PROJECT.flows.length, 'evidence-backed runtime flow', 'evidence-backed runtime flows')
+        : 'end-to-end runtime path not mapped'
+      $('projectEffectSeam').classList.toggle('connected', PROJECT.flows.length > 0)
+
+      const coverageParts = []
+      if (PROJECT.knowledge.scannedKinds.length) coverageParts.push('Scanned: ' + PROJECT.knowledge.scannedKinds.join(', ') + '.')
+      if (PROJECT.knowledge.partialKinds.length) coverageParts.push('Partially scanned: ' + PROJECT.knowledge.partialKinds.join(', ') + '.')
+      const scannedText = coverageParts.length ? coverageParts.join(' ') : 'No entry category reports scanned coverage.'
+      const missingText = PROJECT.knowledge.unavailableKinds.length
+        ? ' ' + fmt(PROJECT.knowledge.unavailableKinds.length) + ' other entry categor' + (PROJECT.knowledge.unavailableKinds.length === 1 ? 'y was' : 'ies were') + ' not scanned.' : ''
+      $('projectKnowledge').textContent = scannedText + missingText + ' Effects: ' + PROJECT.knowledge.effects + '. End-to-end flows: ' + PROJECT.knowledge.flows + '.'
+
+      $('projectAreas').innerHTML = primaryProjectAreas.length
+        ? primaryProjectAreas.slice(0, 8).map((area) => '<div class="area-preview-row"><strong>' + esc(area.name) + '</strong><span>'
+          + noun(area.fileCount, 'file', 'files') + ' · ' + noun(area.functionsWithoutSymbolTests, 'function without a symbol test', 'functions without symbol tests') + '</span></div>').join('')
+          + (PROJECT.areas.length > 8 ? '<div class="area-preview-row"><strong>+' + fmt(PROJECT.areas.length - 8) + ' more areas</strong><span>available in Dependencies</span></div>' : '')
+        : '<div class="ov-empty">No structural areas were extracted.</div>'
+
+      $('riskSummary').textContent = PROJECT.risks.length
+        ? noun(applicationRisks.length, 'application concern', 'application concerns') + ' and '
+          + noun(toolingRisks.length, 'tooling or benchmark concern', 'tooling or benchmark concerns')
+          + '. Each scope is ranked separately by direct dependent files, then missing symbol-level tests.'
+        : 'No file-level test gaps were found in the current structural snapshot.'
+      const renderRiskRows = (risks) => risks.map((risk) => {
+            const causes = []
+            if (risk.testedHow === 'none') causes.push('no test edge reaches file')
+            if (risk.functionsWithoutSymbolTests) causes.push(noun(risk.functionsWithoutSymbolTests, 'exported function without a symbol test', 'exported functions without symbol tests'))
+            return '<button class="risk-row" data-goto="' + esc(risk.id) + '"><span><strong>' + esc(risk.name) + '</strong><small>'
+              + esc(risk.file) + ' · ' + esc(risk.area) + (risk.scope === 'tooling' ? ' · repository tooling' : '') + '</small></span><span class="risk-cause">' + esc(causes.join(' · '))
+              + '</span><span class="risk-impact">' + esc(directImpact(risk)) + '</span></button>'
+          }).join('')
+      const renderRiskGroup = (label, risks, limit) => {
+        if (!risks.length) return ''
+        const shown = risks.slice(0, limit)
+        return '<section class="risk-group"><h3>' + esc(label) + ' · ' + fmt(risks.length) + '</h3>' + renderRiskRows(shown)
+          + (risks.length > shown.length ? '<div class="relation-empty">+' + fmt(risks.length - shown.length) + ' more in this scope; use search to inspect a specific file.</div>' : '') + '</section>'
+      }
+      $('riskRows').innerHTML = PROJECT.risks.length
+        ? renderRiskGroup('Application code', applicationRisks, 10) + renderRiskGroup('Repository tooling and benchmarks', toolingRisks, 5)
+        : '<div class="ov-empty">No evidence-backed change risks to list.</div>'
+
+      const applicationAreas = PROJECT.areas.filter((area) => area.files.some((file) => file.scope === 'application'))
+      const toolingAreas = PROJECT.areas.length - applicationAreas.length
+      const applicationRisk = (area) => area.files.filter((file) => file.scope === 'application')
+        .reduce((total, file) => ({ files: total.files + (file.testedHow === 'none' ? 1 : 0), functions: total.functions + file.functionsWithoutSymbolTests }), { files: 0, functions: 0 })
+      const riskAreaRows = [...applicationAreas].sort((a, b) => {
+        const aa = applicationRisk(a), bb = applicationRisk(b)
+        return bb.files - aa.files || bb.functions - aa.functions || a.name.localeCompare(b.name)
+      })
+      $('riskAreas').innerHTML = riskAreaRows.slice(0, 14).map((area) => {
+        const files = area.files.filter((file) => file.scope === 'application')
+        const reached = files.filter((file) => file.testedHow !== 'none').length
+        const functionsWithoutSymbolTests = files.reduce((sum, file) => sum + file.functionsWithoutSymbolTests, 0)
+        const percent = files.length ? Math.round((reached / files.length) * 100) : 0
+        return '<div class="risk-area"><div class="risk-area-head"><strong>' + esc(area.name) + '</strong><span>' + fmt(reached) + '/' + fmt(files.length)
+          + ' files reached · ' + noun(functionsWithoutSymbolTests, 'function without a symbol test', 'functions without symbol tests') + '</span></div><div class="risk-bar" aria-label="'
+          + fmt(percent) + '% of files have test evidence"><span style="width:' + fmt(percent) + '%"></span></div></div>'
+      }).join('')
+      $('riskScopeNote').textContent = toolingAreas
+        ? noun(toolingAreas, 'tooling/benchmark area is', 'tooling/benchmark areas are') + ' excluded from this application-area summary.'
+        : 'No separate tooling or benchmark areas were detected from conventional top-level paths.'
+
+      let selectedProjectArea = PROJECT.selectedArea
+      const relationRows = (relations, side) => relations.length
+        ? relations.slice(0, 8).map((relation) => {
+            const target = side === 'usedBy' ? relation.from : relation.to
+            const typeText = relation.typeOnly ? ' · ' + fmt(relation.typeOnly) + ' type-only' : ''
+            return '<button class="relation-row" data-area="' + esc(target) + '"><strong>' + esc(target) + '</strong><span>'
+              + noun(relation.count, 'import relationship', 'import relationships') + ' from ' + noun(relation.sourceFiles, 'source file', 'source files')
+              + ' to ' + noun(relation.targetFiles, 'target file', 'target files') + typeText + '</span></button>'
+          }).join('') + (relations.length > 8 ? '<div class="relation-empty">+' + fmt(relations.length - 8) + ' more connected areas; select one from the area list.</div>' : '')
+        : '<div class="relation-empty">No cross-area imports in this direction.</div>'
+
+      const renderProjectArea = () => {
+        const area = PROJECT.areas.find((item) => item.id === selectedProjectArea) || PROJECT.areas[0]
+        if (!area) {
+          $('areaNav').innerHTML = '<div class="relation-empty">No code areas extracted.</div>'
+          $('areaTitle').textContent = 'No area available'
+          $('areaSummary').textContent = ''
+          $('areaSelected').innerHTML = ''
+          $('areaUsedBy').innerHTML = '<div class="relation-empty">Unavailable</div>'
+          $('areaDependsOn').innerHTML = '<div class="relation-empty">Unavailable</div>'
+          $('areaFiles').innerHTML = ''
+          return
+        }
+        selectedProjectArea = area.id
+        const areaButtons = (areas) => areas.map((item) => '<button class="' + (item.id === area.id ? 'active' : '') + '" data-area="'
+          + esc(item.id) + '"><strong>' + esc(item.name) + '</strong><span>' + fmt(item.fileCount) + '</span></button>').join('')
+        $('areaNav').innerHTML = areaButtons(primaryProjectAreas)
+          + (secondaryProjectAreas.length ? '<details class="area-more"' + (primaryProjectAreaIds.has(area.id) ? '' : ' open') + '><summary>'
+            + fmt(secondaryProjectAreas.length) + ' more areas</summary><div>' + areaButtons(secondaryProjectAreas) + '</div></details>' : '')
+        $('areaTitle').textContent = area.name
+        $('areaSummary').textContent = (area.entryCount ? noun(area.entryCount, 'known entry', 'known entries') + ' · ' : '')
+          + noun(area.fileCount, 'code file', 'code files') + ' · ' + noun(area.internalImports, 'internal import', 'internal imports')
+          + ' · ' + noun(area.testEdges, 'test edge', 'test edges') + ' from ' + noun(area.testFiles, 'test file', 'test files') + '.'
+        $('areaSelected').innerHTML = '<strong>' + esc(area.name) + '</strong><span>' + noun(area.fileCount, 'file', 'files') + ' · '
+          + noun(area.functionsWithoutSymbolTests, 'function without a symbol test', 'functions without symbol tests') + (area.entryCount ? ' · ' + noun(area.entryCount, 'entry', 'entries') : '')
+          + '<br>' + noun(area.dependsOn.length, 'outgoing area relationship', 'outgoing area relationships')
+          + ' · ' + noun(area.usedBy.length, 'incoming area relationship', 'incoming area relationships') + '</span>'
+        $('areaUsedBy').innerHTML = area.usedBy.length ? relationRows(area.usedBy, 'usedBy')
+          : '<div class="relation-empty">' + (area.entryCount ? 'External entry area: no other code area imports it.' : 'No cross-area imports in this direction.') + '</div>'
+        $('areaDependsOn').innerHTML = relationRows(area.dependsOn, 'dependsOn')
+        $('areaFileCount').textContent = noun(area.fileCount, 'file', 'files')
+        $('areaFiles').innerHTML = area.files.slice(0, 24).map((file) => '<button class="area-file" data-goto="' + esc(file.id) + '"><span class="path">'
+          + esc(file.file) + '</span><span class="meta">' + directImpact(file)
+          + ' · ' + (file.testedHow === 'none' ? 'no test edge' : esc(file.testedHow) + ' test') + '</span></button>').join('')
+          + (area.files.length > 24 ? '<div class="more">+' + fmt(area.files.length - 24) + ' more files; use search to jump directly.</div>' : '')
+      }
+      renderProjectArea()
+
+      $('dependencies').addEventListener('click', (ev) => {
+        const area = ev.target.closest('[data-area]')
+        if (area) { selectedProjectArea = area.dataset.area; renderProjectArea(); return }
+        const target = ev.target.closest('[data-goto]')
+        if (target && ix.byId.has(target.dataset.goto)) focusOn(target.dataset.goto)
+      })
+      $('risk').addEventListener('click', (ev) => {
+        const target = ev.target.closest('[data-goto]')
+        if (target && ix.byId.has(target.dataset.goto)) focusOn(target.dataset.goto)
+      })
+
+      // ---------- Flow Atlas: semantic facts only, never graph-topology guesses ----------
+      const FLOW_KIND_LABELS = new Map([
+        ['app_boot', 'Application boot'], ['http_route', 'HTTP routes'], ['ui_route', 'UI routes'],
+        ['cli_command', 'CLI commands'], ['schedule', 'Schedules'], ['queue_consumer', 'Queue consumers'],
+        ['event_handler', 'Event handlers'], ['webhook', 'Webhooks'], ['ci_job', 'CI jobs'],
+      ])
+      const FLOW_KIND_ORDER = [...FLOW_KIND_LABELS.keys()]
+      const FLOW_TRIGGERS = FLOW_ATLAS && Array.isArray(FLOW_ATLAS.triggers) ? FLOW_ATLAS.triggers.filter(flowRecord) : []
+      const FLOW_EFFECTS = FLOW_ATLAS && Array.isArray(FLOW_ATLAS.effects) ? FLOW_ATLAS.effects.filter(flowRecord) : []
+      const FLOW_FACTS = FLOW_ATLAS && Array.isArray(FLOW_ATLAS.facts) ? FLOW_ATLAS.facts.filter(flowRecord) : []
+      const APPLICATION_FLOWS = FLOW_ATLAS && Array.isArray(FLOW_ATLAS.flows) ? FLOW_ATLAS.flows.filter(flowRecord) : []
+      const FLOW_GAPS = FLOW_ATLAS && Array.isArray(FLOW_ATLAS.gaps) ? FLOW_ATLAS.gaps.filter(flowRecord) : []
+      const FLOW_EXTRACTORS = FLOW_ATLAS && Array.isArray(FLOW_ATLAS.extractors) ? FLOW_ATLAS.extractors.filter(flowRecord) : []
+      const FACT_BY_ID = new Map(FLOW_FACTS.filter((fact) => typeof fact.id === 'string').map((fact) => [fact.id, fact]))
+      const TRIGGER_BY_ID = new Map(FLOW_TRIGGERS.filter((trigger) => typeof trigger.id === 'string').map((trigger) => [trigger.id, trigger]))
+      const EFFECT_BY_ID = new Map(FLOW_EFFECTS.filter((effect) => typeof effect.id === 'string').map((effect) => [effect.id, effect]))
+      const EVIDENCE_CLASSES = new Set(['exact', 'declared', 'observed', 'inferred', 'unknown'])
+      const COVERAGE_STATUSES = new Set(['scanned', 'partial', 'unavailable'])
+      const flowLabel = (value) => String(value || 'unknown').split('_').join(' ')
+      const evidenceClassOf = (fact) => {
+        const value = flowRecord(fact && fact.evidence) && typeof fact.evidence.class === 'string' ? fact.evidence.class : 'unknown'
+        return EVIDENCE_CLASSES.has(value) ? value : 'unknown'
+      }
+      const flowSourceText = (source) => {
+        if (!flowRecord(source)) return 'source unavailable'
+        let text = typeof source.file === 'string' && source.file ? source.file : 'source unavailable'
+        if (typeof source.line === 'number') text += ':' + source.line
+        if (typeof source.pointer === 'string' && source.pointer) text += ' · ' + source.pointer
+        return text
+      }
+      const triggerCoverage = FLOW_ATLAS && flowRecord(FLOW_ATLAS.coverage) && flowRecord(FLOW_ATLAS.coverage.triggerKinds)
+        ? FLOW_ATLAS.coverage.triggerKinds : {}
+      const effectCoverage = FLOW_ATLAS && flowRecord(FLOW_ATLAS.coverage) ? FLOW_ATLAS.coverage.effects : null
+      const endToEndCoverage = FLOW_ATLAS && flowRecord(FLOW_ATLAS.coverage) ? FLOW_ATLAS.coverage.flows : null
+      const coverageView = (item) => {
+        if (!FLOW_ATLAS) return { status: 'unavailable', text: 'Unavailable', reason: 'No Flow Atlas was embedded in this viewer.' }
+        if (!flowRecord(item) || !COVERAGE_STATUSES.has(item.status)) return { status: 'unknown', text: 'Unknown', reason: 'No valid coverage record was embedded for this concept.' }
+        const reason = typeof item.reason === 'string' && item.reason ? item.reason : ''
+        if (item.status === 'unavailable') return { status: 'unavailable', text: 'Unavailable', reason: reason || 'No adapter reported coverage for this concept.' }
+        if (item.status === 'partial') {
+          const text = typeof item.count === 'number' ? fmt(item.count) + ' known' : 'Partial'
+          const omitted = typeof item.omitted === 'number' ? fmt(item.omitted) + ' omitted. ' : ''
+          return { status: 'partial', text, reason: omitted + (reason || 'The adapter reported incomplete coverage.') }
+        }
+        return {
+          status: 'scanned',
+          text: typeof item.count === 'number' ? fmt(item.count) + ' found' : 'Scanned',
+          reason: reason || 'An adapter completed this bounded scan.',
+        }
+      }
+
+      const coverageKinds = [...FLOW_KIND_ORDER]
+      for (const kind of Object.keys(triggerCoverage).sort()) if (!coverageKinds.includes(kind)) coverageKinds.push(kind)
+      const coverageRows = coverageKinds.map((kind) => ({
+        label: FLOW_KIND_LABELS.get(kind) || flowLabel(kind),
+        view: coverageView(triggerCoverage[kind]),
+      }))
+      const SCANNED_TRIGGER_KINDS = coverageKinds.filter((kind) => {
+        const view = coverageView(triggerCoverage[kind])
+        return view.status === 'scanned' || view.status === 'partial'
+      })
+      const TRIGGER_KNOWLEDGE_AVAILABLE = !!FLOW_ATLAS && (FLOW_TRIGGERS.length > 0 || SCANNED_TRIGGER_KINDS.length > 0)
+      coverageRows.push({ label: 'Effects', view: coverageView(effectCoverage) })
+      coverageRows.push({ label: 'End-to-end flows', view: coverageView(endToEndCoverage) })
+      $('flowCoverage').innerHTML = coverageRows.map((row) => '<div class="flow-coverage-row"><span class="label">' + esc(row.label)
+        + '<span class="reason">' + esc(row.view.reason) + '</span></span><span class="flow-chip ' + row.view.status + '">' + esc(row.view.text) + '</span></div>').join('')
+
+      const renderTrigger = (trigger) => {
+        const facts = (Array.isArray(trigger.factIds) ? trigger.factIds : []).map((id) => FACT_BY_ID.get(id)).filter(Boolean)
+        const evidence = [...new Set(facts.map(evidenceClassOf))]
+        if (!evidence.length) evidence.push('unknown')
+        const gapIds = Array.isArray(trigger.gapIds) ? trigger.gapIds.filter((id) => typeof id === 'string') : []
+        const entryId = typeof trigger.entryNodeId === 'string' && ix.byId.has(trigger.entryNodeId) ? trigger.entryNodeId : null
+        const name = typeof trigger.name === 'string' && trigger.name ? trigger.name : (typeof trigger.id === 'string' ? trigger.id : 'unnamed trigger')
+        const target = typeof trigger.target === 'string' && trigger.target ? trigger.target : 'target unavailable'
+        const kind = typeof trigger.kind === 'string' ? trigger.kind : 'unknown'
+        const factRows = facts.length ? facts.map((fact) => {
+          const ev = flowRecord(fact.evidence) ? fact.evidence : {}
+          const cls = evidenceClassOf(fact)
+          const explanation = typeof ev.explanation === 'string' && ev.explanation ? ev.explanation : 'No evidence explanation was recorded.'
+          const extractor = typeof ev.extractor === 'string' && ev.extractor ? ev.extractor : 'extractor unavailable'
+          return '<div class="flow-fact"><span class="flow-chip ' + cls + '">' + cls + '</span> ' + esc(explanation)
+            + '<span class="src">' + esc(extractor + ' · ' + flowSourceText(ev.source)) + '</span></div>'
+        }).join('') : '<div class="flow-fact"><span class="flow-chip unknown">unknown</span> No supporting fact record was embedded for this trigger.</div>'
+        const state = gapIds.length
+          ? '<span class="state gap">' + fmt(gapIds.length) + ' explicit gap' + (gapIds.length === 1 ? '' : 's') + '</span>'
+          : entryId ? '<span class="state">structural target resolved</span>' : '<span class="state gap">structural target unavailable</span>'
+        const focus = entryId ? '<button class="flow-focus" data-goto="' + esc(entryId) + '">Focus entry</button>' : ''
+        return '<details class="flow-trigger"><summary class="flow-trigger-top"><span><span class="name">' + esc(name) + '</span><span class="target">' + esc(target) + '</span></span>'
+          + '<span class="flow-badges"><span class="flow-chip kind">' + esc(flowLabel(kind)) + '</span>'
+          + evidence.map((cls) => '<span class="flow-chip ' + cls + '">' + cls + '</span>').join('') + '</span></summary>'
+          + '<div class="flow-facts">' + factRows + '</div><div class="flow-target-row">' + state + focus + '</div></details>'
+      }
+
+      $('flowTriggerCount').textContent = TRIGGER_KNOWLEDGE_AVAILABLE
+        ? fmt(FLOW_TRIGGERS.length) + ' known' : 'unavailable'
+      if (!FLOW_ATLAS) {
+        $('flowTriggers').innerHTML = '<div class="ov-empty">Entry-trigger knowledge is unavailable because no Flow Atlas was embedded. The structural graph is not used as a substitute.</div>'
+      } else if (FLOW_TRIGGERS.length) {
+        const groupedTriggers = new Map()
+        for (const trigger of FLOW_TRIGGERS) {
+          const kind = typeof trigger.kind === 'string' ? trigger.kind : 'unknown'
+          const rows = groupedTriggers.get(kind) || []
+          rows.push(trigger); groupedTriggers.set(kind, rows)
+        }
+        const orderedGroups = [...groupedTriggers].sort((a, b) => {
+          const ai = FLOW_KIND_ORDER.indexOf(a[0]), bi = FLOW_KIND_ORDER.indexOf(b[0])
+          return (ai < 0 ? FLOW_KIND_ORDER.length : ai) - (bi < 0 ? FLOW_KIND_ORDER.length : bi) || a[0].localeCompare(b[0])
+        })
+        const INITIAL_TRIGGER_ROWS = 6
+        $('flowTriggers').innerHTML = orderedGroups.map(([kind, rows]) => {
+          const shown = rows.slice(0, INITIAL_TRIGGER_ROWS)
+          const remaining = rows.slice(INITIAL_TRIGGER_ROWS)
+          const disclosure = remaining.length ? '<details class="flow-more"><summary>Show ' + fmt(remaining.length) + ' more ' + esc((FLOW_KIND_LABELS.get(kind) || flowLabel(kind)).toLowerCase()) + '</summary>'
+            + remaining.map(renderTrigger).join('') + '</details>' : ''
+          return '<section class="flow-kind-group"><h3>' + esc(FLOW_KIND_LABELS.get(kind) || flowLabel(kind))
+            + '<span>' + fmt(rows.length) + '</span></h3>' + shown.map(renderTrigger).join('') + disclosure + '</section>'
+        }).join('')
+      } else {
+        $('flowTriggers').innerHTML = '<div class="ov-empty">' + (SCANNED_TRIGGER_KINDS.length
+          ? 'No entry trigger was emitted by the adapters that ran. Unavailable categories remain unknown; this is not evidence that the application has no entries.'
+          : 'No trigger category reports scanned coverage. Entry-trigger knowledge is unavailable.') + '</div>'
+      }
+
+      const knownRecordRows = (items, type) => {
+        if (!items.length) return ''
+        return '<div class="flow-facts">' + items.slice(0, 8).map((item) => {
+          const name = typeof item.name === 'string' && item.name ? item.name : (typeof item.id === 'string' ? item.id : 'unnamed record')
+          if (type === 'effect') {
+            const kind = typeof item.kind === 'string' ? flowLabel(item.kind) : 'effect kind unknown'
+            const nodeId = typeof item.nodeId === 'string' && ix.byId.has(item.nodeId) ? item.nodeId : null
+            const effectFacts = (Array.isArray(item.factIds) ? item.factIds : []).map((id) => FACT_BY_ID.get(id)).filter(Boolean)
+            const evidence = [...new Set(effectFacts.map(evidenceClassOf))]
+            const sources = effectFacts.map((fact) => flowRecord(fact.evidence) ? flowSourceText(fact.evidence.source) : '').filter(Boolean)
+            return '<div class="flow-fact"><b>' + esc(name) + '</b> · ' + esc(kind) + ' '
+              + evidence.map((value) => '<span class="flow-chip ' + value + '">' + esc(value) + '</span>').join(' ')
+              + (nodeId ? ' <button class="flow-focus" data-goto="' + esc(nodeId) + '">Focus</button>' : '')
+              + (sources.length ? '<span class="src">' + esc(sources[0]) + '</span>' : '') + '</div>'
+          }
+          const cov = flowRecord(item.coverage) ? item.coverage : {}
+          const bits = []
+          if (typeof cov.knownSteps === 'number') bits.push(fmt(cov.knownSteps) + ' known steps')
+          if (typeof cov.inferredSteps === 'number') bits.push(fmt(cov.inferredSteps) + ' inferred')
+          if (typeof cov.gaps === 'number') bits.push(fmt(cov.gaps) + ' gaps')
+          const freshness = typeof item.freshness === 'string' ? item.freshness : 'freshness unknown'
+          const trigger = typeof item.triggerId === 'string' ? TRIGGER_BY_ID.get(item.triggerId) : null
+          const triggerName = trigger && typeof trigger.name === 'string' ? trigger.name : 'trigger unavailable'
+          const triggerKind = trigger && typeof trigger.kind === 'string' ? flowLabel(trigger.kind) : 'unknown entry kind'
+          const terminalEffects = (Array.isArray(item.terminalEffectIds) ? item.terminalEffectIds : [])
+            .map((id) => EFFECT_BY_ID.get(id)).filter(Boolean)
+          const terminalText = terminalEffects.length
+            ? terminalEffects.map((effect) => (typeof effect.name === 'string' && effect.name ? effect.name : effect.id)
+              + (typeof effect.kind === 'string' ? ' (' + flowLabel(effect.kind) + ')' : '')).join(' · ')
+            : 'terminal effect unavailable'
+          const steps = Array.isArray(item.steps) ? item.steps.filter(flowRecord) : []
+          const shownSteps = steps.slice(0, 10)
+          const stepRows = shownSteps.map((step, index) => {
+            const nodeId = typeof step.nodeId === 'string' && ix.byId.has(step.nodeId) ? step.nodeId : null
+            const role = typeof step.role === 'string' && step.role ? step.role : 'unnamed step'
+            const evidence = typeof step.evidence === 'string' && EVIDENCE_CLASSES.has(step.evidence) ? step.evidence : 'unknown'
+            const focus = nodeId ? '<button class="flow-focus" data-goto="' + esc(nodeId) + '">Focus</button>' : ''
+            return '<div class="flow-path-step"><span class="flow-step-index">' + String(index + 1).padStart(2, '0') + '</span>'
+              + '<span class="flow-step-copy"><strong>' + esc(role) + ' <span class="flow-chip ' + evidence + '">' + esc(evidence) + '</span></strong>'
+              + '<small>' + esc(nodeId || (typeof step.nodeId === 'string' ? step.nodeId : 'node unavailable')) + '</small></span>' + focus + '</div>'
+          }).join('')
+          const moreSteps = steps.length > shownSteps.length ? '<div class="flow-story-more">+' + fmt(steps.length - shownSteps.length) + ' more evidence-backed steps</div>' : ''
+          const freshnessClass = freshness === 'fresh' || freshness === 'stale' ? freshness : 'unknown'
+          return '<article class="flow-story"><div class="flow-story-head"><span><b>' + esc(name) + '</b><span class="meta">' + esc(bits.length ? bits.join(' · ') : 'step coverage unavailable') + '</span></span>'
+            + '<span class="flow-chip ' + freshnessClass + '">' + esc(freshness) + '</span></div>'
+            + '<div class="flow-boundary"><span>Starts</span><b>' + esc(triggerName + ' · ' + triggerKind) + '</b></div>'
+            + '<div class="flow-path">' + (stepRows || '<div class="flow-fact">No evidence-backed steps were embedded.</div>') + '</div>' + moreSteps
+            + '<div class="flow-boundary"><span>Ends</span><b>' + esc(terminalText) + '</b></div></article>'
+        }).join('') + (items.length > 8 ? '<div class="more">+' + fmt(items.length - 8) + ' more</div>' : '') + '</div>'
+      }
+      const statusBlock = (label, item, records, type) => {
+        const view = coverageView(item)
+        return '<div class="flow-status"><div class="top"><span class="label">' + esc(label) + '</span><span class="flow-chip ' + view.status + '">' + esc(view.text) + '</span></div>'
+          + '<p>' + esc(view.reason) + '</p>' + knownRecordRows(records, type) + '</div>'
+      }
+      $('flowStatuses').innerHTML = statusBlock('Effects', effectCoverage, FLOW_EFFECTS, 'effect')
+        + statusBlock('End-to-end flows', endToEndCoverage, APPLICATION_FLOWS, 'flow')
+
+      $('flowGapCount').textContent = FLOW_ATLAS ? fmt(FLOW_GAPS.length) + ' reported' : 'unavailable'
+      $('flowGaps').innerHTML = !FLOW_ATLAS
+        ? '<div class="ov-empty">The gap ledger is unavailable because no Flow Atlas was embedded.</div>'
+        : FLOW_GAPS.length ? FLOW_GAPS.map((gap) => {
+            const kind = typeof gap.kind === 'string' ? flowLabel(gap.kind) : 'unknown gap'
+            const explanation = typeof gap.explanation === 'string' && gap.explanation ? gap.explanation : 'No explanation was recorded.'
+            return '<div class="flow-gap"><span class="kind">' + esc(kind) + '</span><p>' + esc(explanation) + '</p><span class="src">' + esc(flowSourceText(gap.source)) + '</span></div>'
+          }).join('')
+        : '<div class="ov-empty">No gaps were reported by the adapters that ran. Unavailable adapters may still hide application boundaries.</div>'
+
+      const atlasAge = FLOW_ATLAS && typeof FLOW_ATLAS.builtAt === 'string' ? ageOf(FLOW_ATLAS.builtAt).label : null
+      $('flowBuilt').textContent = FLOW_ATLAS ? 'flow snapshot ' + (atlasAge || 'age unknown') + ' · schema v' + String(FLOW_ATLAS.schemaVersion) : 'no flow snapshot'
+      $('flowAvailability').className = 'flow-banner ' + (TRIGGER_KNOWLEDGE_AVAILABLE ? 'available' : 'unavailable')
+      $('flowAvailability').textContent = !FLOW_ATLAS
+        ? 'Flow Atlas is unavailable in this snapshot. Routes, schedules, queues, CLI entries, effects and end-to-end flows remain unknown; graph topology is not used to guess them.'
+        : TRIGGER_KNOWLEDGE_AVAILABLE
+          ? 'Flow Atlas is embedded with ' + fmt(FLOW_TRIGGERS.length) + ' known trigger' + (FLOW_TRIGGERS.length === 1 ? '' : 's') + ' from ' + fmt(FLOW_EXTRACTORS.length) + ' adapter' + (FLOW_EXTRACTORS.length === 1 ? '' : 's') + '. Results are bounded by the coverage matrix; this is not a runtime trace.'
+          : 'Flow Atlas is embedded, but no trigger category reports scanned coverage. Entry-trigger knowledge is unavailable; graph topology is not used to fill the gap.'
+
+      const overviewFlowCard = $('ovFlowSummary').closest('.ov-gap')
+      if (!FLOW_ATLAS) {
+        $('ovFlowBadge').textContent = 'unavailable'
+        $('ovFlowSummary').textContent = 'No Flow Atlas was embedded. Application triggers, effects, routes, schedules, queues and CLI entries are unavailable; this viewer does not infer them from graph topology.'
+      } else if (FLOW_TRIGGERS.length) {
+        overviewFlowCard.classList.add('has-data')
+        $('ovFlowBadge').className = 'chip ok'
+        $('ovFlowBadge').textContent = fmt(FLOW_TRIGGERS.length) + ' known'
+        const effectsView = coverageView(effectCoverage)
+        const flowsView = coverageView(endToEndCoverage)
+        $('ovFlowSummary').textContent = fmt(FLOW_TRIGGERS.length) + ' evidence-backed entry trigger' + (FLOW_TRIGGERS.length === 1 ? ' is' : 's are') + ' known. Effects: ' + effectsView.text + '. End-to-end flows: ' + flowsView.text + '.'
+      } else {
+        $('ovFlowBadge').textContent = SCANNED_TRIGGER_KINDS.length ? '0 known' : 'unavailable'
+        const scannedLabels = SCANNED_TRIGGER_KINDS.map((kind) => FLOW_KIND_LABELS.get(kind) || flowLabel(kind))
+        $('ovFlowSummary').textContent = scannedLabels.length
+          ? 'No entry trigger was emitted in the scanned categories (' + scannedLabels.join(', ') + '). Unavailable categories remain unknown, so this is not a claim that the application has no entries.'
+          : 'Flow Atlas is embedded, but no trigger category reports scanned coverage. Entry knowledge is unavailable.'
+      }
+
+      $('flows').addEventListener('click', (ev) => {
+        const target = ev.target.closest('[data-goto]')
+        if (target && ix.byId.has(target.dataset.goto)) focusOn(target.dataset.goto)
+      })
+
+      $('overview').addEventListener('click', (ev) => {
+        const lensTarget = ev.target.closest('[data-overview-lens]')
+        if (lensTarget) {
+          if (lensTarget.dataset.overviewLens === 'flows') showFlows()
+          else if (lensTarget.dataset.overviewLens === 'risk') showRisk()
+          else if (lensTarget.dataset.overviewLens === 'dependencies') showDependencies()
+          else if (lensTarget.dataset.overviewLens === 'map') { tmRoot = TREE; showMap() }
+          else if (lensTarget.dataset.overviewLens === 'wiring') showWiring()
+          return
+        }
+        const target = ev.target.closest('[data-goto]')
+        if (target && ix.byId.has(target.dataset.goto)) focusOn(target.dataset.goto)
+      })
 
       const hubsEl = $('hubs')
       const hubNodes = GRAPH.nodes.filter((n) => n.kind === 'file').map((n) => ({ n, imp: importance(ix, n.id) }))
@@ -385,7 +1358,7 @@
       refreshCanvasColors()
 
       const fitCanvas = () => {
-        const r = canvas.parentElement.getBoundingClientRect()
+        const r = canvas.getBoundingClientRect()
         const dpr = window.devicePixelRatio || 1
         canvas.width = r.width * dpr; canvas.height = r.height * dpr
         canvas.style.width = r.width + 'px'; canvas.style.height = r.height + 'px'
@@ -524,17 +1497,18 @@
 
       const hitAt = (px, py) => { for (let i = hitRects.length - 1; i >= 0; i--) { const h = hitRects[i]; if (px >= h.x && px <= h.x + h.w && py >= h.y && py <= h.y + h.h) return h } return null }
 
-      // ---------- wiring lens: hierarchical edge bundling (Holten) over EXACT import edges ----------
+      // ---------- wiring lens: hierarchical edge bundling (Holten) over import edges ----------
       // Code files sit on a ring grouped by folder; each import edge is a curve pulled through the folder
       // hierarchy, so coupling between modules reads as bundled strands and the SCC cycles glow amber.
-      // Exact imports only — inferred call edges would present guesses as structure.
+      // Calls stay out of this structural lens; edge-confidence totals remain explicit on Overview.
       const wire = $('wire')
       const wctx = wire.getContext('2d')
       let wHover = null // {type:'leaf', id} | {type:'arc', i}
       const WPAL = ['#5ccfe6', '#ffae57', '#b19bff', '#6ad28a', '#ff8b94', '#7fd1ff', '#f7c66b', '#c792ea', '#9ccc65', '#4db6ac', '#f06292', '#90a4ae']
       const WIRE = { R: 0, cx: 0, cy: 0, W: 0, H: 0, N: 0, leafPos: new Map(), arcs: [], base: null, dim: null, edges: 0, files: 0 }
 
-      const wireTopo = (() => {
+      let wireTopo = null
+      const buildWireTopo = () => {
         const leaves = []
         const topName = new Map() // leaf -> the child-of-root group it sits under (itself when at repo root)
         const walk = (node, depth, top) => {
@@ -569,11 +1543,12 @@
         for (const l of leaves) maxDepth = Math.max(maxDepth, l._wd)
         const hubs = new Set(leaves.map((l) => l).sort((p, q) => importance(ix, q.fileId) - importance(ix, p.fileId)).slice(0, 34))
         return { leaves, topName, idx, paths, byLeaf, inC, outC, maxDepth, hubs }
-      })()
+      }
 
       const wirePos = new Map() // tree node -> {x, y, th}
       const wireLayout = () => {
-        const r = wire.parentElement.getBoundingClientRect()
+        if (!wireTopo) wireTopo = buildWireTopo()
+        const r = wire.getBoundingClientRect()
         const dpr = window.devicePixelRatio || 1
         wire.width = r.width * dpr; wire.height = r.height * dpr
         wire.style.width = r.width + 'px'; wire.style.height = r.height + 'px'
@@ -812,20 +1787,36 @@
       // ---------- crumb ----------
       const renderCrumb = () => {
         const el = $('crumb')
+        if (mode === 'overview') {
+          el.innerHTML = '<span class="here">' + esc(REPO) + '</span> <span class="sep">·</span> <span>project snapshot</span>'
+          return
+        }
+        if (mode === 'flows') {
+          el.innerHTML = '<a data-home="1" role="button" tabindex="0">' + esc(REPO) + '</a> <span class="sep">›</span> <span class="here">flows</span> <span class="sep">·</span> <span>semantic evidence only</span>'
+          return
+        }
         if (mode === 'focus') {
-          el.innerHTML = '<a data-home="1">' + esc(REPO) + '</a> <span class="sep">›</span> <span class="here">' + esc(focusId) + '</span>'
+          el.innerHTML = '<a data-home="1" role="button" tabindex="0">' + esc(REPO) + '</a> <span class="sep">›</span> <span class="here">' + esc(focusId) + '</span>'
+          return
+        }
+        if (mode === 'risk') {
+          el.innerHTML = '<a data-home="1" role="button" tabindex="0">' + esc(REPO) + '</a> <span class="sep">›</span> <span class="here">change risk</span> <span class="sep">·</span> <span>ranked evidence</span>'
+          return
+        }
+        if (mode === 'dependencies') {
+          el.innerHTML = '<a data-home="1" role="button" tabindex="0">' + esc(REPO) + '</a> <span class="sep">›</span> <span class="here">dependencies</span> <span class="sep">·</span> <span>selected area only</span>'
           return
         }
         if (mode === 'wiring') {
-          el.innerHTML = '<a data-home="1">' + esc(REPO) + '</a> <span class="sep">›</span> <span class="here">wiring</span> <span class="sep">·</span> '
-            + '<span>' + fmt(WIRE.edges) + ' exact import edges between ' + fmt(WIRE.files) + ' code files · <span style="color:var(--untested)">cycles in amber</span> · hover to trace</span>'
+          el.innerHTML = '<a data-home="1" role="button" tabindex="0">' + esc(REPO) + '</a> <span class="sep">›</span> <span class="here">dependencies</span> <span class="sep">·</span> '
+            + '<span>' + fmt(WIRE.edges) + ' import edges between ' + fmt(WIRE.files) + ' code files · <span style="color:var(--untested)">cycles in amber</span> · hover to trace</span>'
           return
         }
         const chain = []; let c = tmRoot
         while (c) { chain.unshift(c); c = c.parent }
         el.innerHTML = chain.map((n, i) => i === chain.length - 1
           ? '<span class="here">' + esc(n.name || REPO) + '</span>'
-          : '<a data-i="' + i + '">' + esc(n.name || REPO) + '</a> <span class="sep">›</span>').join(' ')
+          : '<a data-i="' + i + '" role="button" tabindex="0">' + esc(n.name || REPO) + '</a> <span class="sep">›</span>').join(' ')
         el._chain = chain
       }
 
@@ -989,10 +1980,11 @@
       })
 
       // ---------- modes + deep link ----------
-      let mode = 'map', focusId = null
+      let mode = 'overview', focusId = null, focusOrigin = 'overview'
       const writeHash = (h) => { if (location.hash !== h) location.hash = h }
       const focusOn = (id) => {
         if (!ix.byId.has(id)) return
+        if (mode !== 'focus') focusOrigin = mode
         focusId = id; mode = 'focus'
         document.body.dataset.mode = 'focus'
         closeOverlay(); hideHover()
@@ -1002,40 +1994,131 @@
         writeHash('#focus=' + id.split('#').join('%23'))
       }
       const renderLens = () => {
-        for (const b of document.querySelectorAll('#lens button')) b.classList.toggle('active', b.dataset.lens === mode)
+        let activeMode = mode === 'focus' ? focusOrigin : mode
+        if (activeMode === 'map') activeMode = 'risk'
+        if (activeMode === 'wiring') activeMode = 'dependencies'
+        const drilldown = mode === 'focus' || mode === 'map' || mode === 'wiring'
+        for (const b of document.querySelectorAll('#lens button')) {
+          const origin = b.dataset.lens === activeMode
+          const active = origin && !drilldown
+          b.classList.toggle('active', active)
+          b.setAttribute('aria-selected', active ? 'true' : 'false')
+          b.tabIndex = origin ? 0 : -1
+        }
+        $('overview').setAttribute('aria-hidden', mode === 'overview' ? 'false' : 'true')
+        $('flows').setAttribute('aria-hidden', mode === 'flows' ? 'false' : 'true')
+        $('risk').setAttribute('aria-hidden', mode === 'risk' ? 'false' : 'true')
+        $('dependencies').setAttribute('aria-hidden', mode === 'dependencies' ? 'false' : 'true')
+        $('tm').setAttribute('aria-hidden', mode === 'map' ? 'false' : 'true')
+        $('wire').setAttribute('aria-hidden', mode === 'wiring' ? 'false' : 'true')
+        $('ego').setAttribute('aria-hidden', mode === 'focus' ? 'false' : 'true')
+      }
+      const showOverview = () => {
+        mode = 'overview'; focusId = null
+        document.body.dataset.mode = 'overview'
+        wHover = null; hideHover(); closeOverlay()
+        renderCrumb(); renderLens()
+        writeHash('')
+      }
+      const showFlows = () => {
+        mode = 'flows'; focusId = null
+        document.body.dataset.mode = 'flows'
+        wHover = null; hideHover(); closeOverlay()
+        renderCrumb(); renderLens()
+        writeHash('#flows')
+      }
+      const showRisk = () => {
+        mode = 'risk'; focusId = null
+        document.body.dataset.mode = 'risk'
+        wHover = null; hideHover(); closeOverlay()
+        renderCrumb(); renderLens()
+        writeHash('#risk')
+      }
+      const showDependencies = () => {
+        mode = 'dependencies'; focusId = null
+        document.body.dataset.mode = 'dependencies'
+        wHover = null; hideHover(); closeOverlay()
+        renderProjectArea(); renderCrumb(); renderLens()
+        writeHash('#dependencies')
       }
       const showMap = () => {
         mode = 'map'; focusId = null
         document.body.dataset.mode = 'map'
-        wHover = null; hideHover()
+        wHover = null; hideHover(); closeOverlay()
+        $('expertTitle').textContent = 'Raw file heatmap'
+        $('expertDescription').textContent = 'Every tile is a file; size means direct dependent code files (exact and inferred are combined here) and amber means no test edge reaches it. Use this only after the ranked risk view.'
+        $('expertBack').textContent = 'Back to change risks'
         renderCrumb(); renderLens()
         requestAnimationFrame(() => requestAnimationFrame(drawTreemap))
-        writeHash('')
+        writeHash('#risk-map')
       }
       const showWiring = () => {
         mode = 'wiring'; focusId = null
         document.body.dataset.mode = 'wiring' // sync style flip -> the stage rect is valid immediately
         hideHover(); closeOverlay()
+        $('expertTitle').textContent = 'All file connections'
+        $('expertDescription').textContent = 'This draws every import edge. It is an expert topology trace, not the project explanation.'
+        $('expertBack').textContent = 'Back to area dependencies'
         renderLens()
         wireLayout(); drawWiring(); renderCrumb()
         writeHash('#wiring')
       }
-      document.getElementById('lens').addEventListener('click', (ev) => {
+      const returnFromFocus = () => {
+        if (focusOrigin === 'wiring') showWiring()
+        else if (focusOrigin === 'dependencies') showDependencies()
+        else if (focusOrigin === 'flows') showFlows()
+        else if (focusOrigin === 'map') showMap()
+        else if (focusOrigin === 'risk') showRisk()
+        else showOverview()
+      }
+      const lensEl = $('lens')
+      lensEl.addEventListener('click', (ev) => {
         const b = ev.target.closest('button'); if (!b) return
-        if (b.dataset.lens === 'wiring' && mode !== 'wiring') showWiring()
-        else if (b.dataset.lens === 'map' && mode !== 'map') { tmRoot = TREE; showMap() }
+        if (b.dataset.lens === 'overview' && mode !== 'overview') showOverview()
+        else if (b.dataset.lens === 'flows' && mode !== 'flows') showFlows()
+        else if (b.dataset.lens === 'dependencies' && mode !== 'dependencies') showDependencies()
+        else if (b.dataset.lens === 'risk' && mode !== 'risk') showRisk()
+      })
+      lensEl.addEventListener('keydown', (ev) => {
+        const buttons = [...lensEl.querySelectorAll('button')]
+        const current = buttons.indexOf(ev.target.closest('button'))
+        if (current < 0) return
+        let next = current
+        if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') next = (current + 1) % buttons.length
+        else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') next = (current - 1 + buttons.length) % buttons.length
+        else if (ev.key === 'Home') next = 0
+        else if (ev.key === 'End') next = buttons.length - 1
+        else return
+        ev.preventDefault(); buttons[next].focus(); buttons[next].click()
+      })
+      $('homeBrand').addEventListener('click', showOverview)
+      $('expertBack').addEventListener('click', () => { if (mode === 'map') showRisk(); else if (mode === 'wiring') showDependencies() })
+      $('stage').addEventListener('click', (ev) => {
+        const target = ev.target.closest('[data-expert]')
+        if (!target) return
+        if (target.dataset.expert === 'map') { tmRoot = TREE; showMap() }
+        else if (target.dataset.expert === 'wiring') showWiring()
       })
       const restoreFromHash = () => {
         const h = location.hash
         if (h.startsWith('#focus=')) { const id = h.slice(7).split('%23').join('#'); if (ix.byId.has(id)) { focusOn(id); return true } }
+        if (h === '#flows') { showFlows(); return true }
         if (h === '#wiring') { showWiring(); return true }
+        if (h === '#dependencies') { showDependencies(); return true }
+        if (h === '#map' || h === '#risk-map') { showMap(); return true }
+        if (h === '#risk') { showRisk(); return true }
+        if (h === '#overview') { showOverview(); return true }
         return false
       }
       window.addEventListener('hashchange', () => {
         const h = location.hash
         if (h.startsWith('#focus=')) { const id = h.slice(7).split('%23').join('#'); if (ix.byId.has(id) && !(mode === 'focus' && focusId === id)) focusOn(id) }
+        else if (h === '#flows') { if (mode !== 'flows') showFlows() }
         else if (h === '#wiring') { if (mode !== 'wiring') showWiring() }
-        else if (mode !== 'map') showMap()
+        else if (h === '#dependencies') { if (mode !== 'dependencies') showDependencies() }
+        else if (h === '#map' || h === '#risk-map') { if (mode !== 'map') { tmRoot = TREE; showMap() } }
+        else if (h === '#risk') { if (mode !== 'risk') showRisk() }
+        else if (mode !== 'overview') showOverview()
       })
 
       // ---------- canvas interactions ----------
@@ -1078,9 +2161,13 @@
       })
       $('crumb').addEventListener('click', (ev) => {
         const a = ev.target.closest('a'); if (!a) return
-        if (a.dataset.home !== undefined) { tmRoot = TREE; showMap(); return }
+        if (a.dataset.home !== undefined) { if (mode === 'focus') returnFromFocus(); else showOverview(); return }
         const chain = $('crumb')._chain
         if (chain && a.dataset.i !== undefined) { tmRoot = chain[+a.dataset.i]; showMap() }
+      })
+      $('crumb').addEventListener('keydown', (ev) => {
+        const a = ev.target.closest('a')
+        if (a && (ev.key === 'Enter' || ev.key === ' ')) { ev.preventDefault(); a.click() }
       })
 
       // ---------- search with ranked pick-list ----------
@@ -1129,22 +2216,34 @@
       const closeOverlay = () => overlay.classList.remove('open')
       overlay.addEventListener('click', (ev) => { if (ev.target === overlay) closeOverlay() })
       const openCycles = () => {
-        const body = CYCLES.length === 0
-          ? '<p class="sub">No non-trivial dependency cycles — the graph is a clean DAG. The Machine God smiles.</p>'
-          : CYCLES.map((c, i) => '<div class="cyc"><h5>cycle ' + (i + 1) + ' · ' + c.length + ' nodes (blast among members is mutual)</h5>'
-              + c.map((id) => '<button data-goto="' + esc(id) + '">' + esc(id) + '</button>').join('') + '</div>').join('')
+        const listCycles = (cycles, label) => cycles.map((c, i) => '<div class="cyc"><h5>' + esc(label) + ' ' + (i + 1) + ' · ' + c.length + ' nodes</h5>'
+          + c.map((id) => '<button data-goto="' + esc(id) + '">' + esc(id) + '</button>').join('') + '</div>').join('')
+        let summary = '', body = ''
+        if (!CYCLE_INFO.known) {
+          summary = 'This producer did not compute strongly connected components.'
+          body = '<p class="sub">Cycle status is unknown; absence of data is not evidence of a clean graph.</p>'
+        } else if (!CYCLE_INFO.split) {
+          summary = CYCLES.length + ' full-graph cycles; runtime/type-only separation is unavailable in this snapshot.'
+          body = CYCLES.length ? listCycles(CYCLES, 'dependency cycle') : '<p class="sub">No non-trivial dependency cycles were found.</p>'
+        } else {
+          summary = CYCLE_INFO.runtime.length + ' runtime · ' + CYCLE_INFO.typeOnlyClosed.length + ' proven type-only closed. The benign label is intentionally conservative.'
+          body = CYCLE_INFO.runtime.length ? listCycles(CYCLE_INFO.runtime, 'runtime cycle') : '<p class="sub">No runtime cycles were found.</p>'
+          if (CYCLE_INFO.typeOnlyClosed.length) body += listCycles(CYCLE_INFO.typeOnlyClosed, 'type-only closed cycle')
+        }
         overlayCard.innerHTML = '<h2>dependency cycles <button class="x" data-close="1" aria-label="close">✕</button></h2>'
-          + '<div class="sub">' + CYCLES.length + ' non-trivial strongly-connected components. Members depend on each other mutually — a change to one can loop back.</div>' + body
+          + '<div class="sub">' + esc(summary) + '</div>' + body
         overlay.classList.add('open')
       }
       const openHelp = () => {
         overlayCard.innerHTML = '<h2>how to read this <button class="x" data-close="1" aria-label="close">✕</button></h2>'
           + '<div class="help">'
-          + '<p><b>The Map.</b> Every box is a file, nested by folder, <b>sized by blast rank</b> (how much depends on it) and colored <span style="color:var(--tested)">tested</span> / <span style="color:var(--untested)">untested ◤</span>. A <b>big amber box</b> is a high-impact file with no test — your top risk. Click a folder to zoom, a file to focus.</p>'
+          + '<p><b>Project.</b> Known entry boundaries, bounded structural areas, explicit runtime unknowns and three concrete change concerns. Runtime and static dependency evidence stay separate.</p>'
+          + '<p><b>Entry points.</b> Semantic boot, route, CLI and other triggers grouped into collapsed rows. Expand one for provenance. <b>Unavailable never means zero</b>, and imports are never presented as execution.</p>'
+          + '<p><b>Change risk.</b> Application and tooling concerns are ranked separately, with exact and inferred direct dependents named. The raw file heatmap is an optional expert drill-down.</p>'
           + '<p><b>Focus.</b> Left column: what it depends on. Right: what breaks if you change it (code only — tests are tallied, not drawn). <b>Dashed links are inferred</b> — possible, not certain. ⟳ marks a mutual cycle member.</p>'
-          + '<p><b>Wiring.</b> Every code file on a ring, grouped by folder; each strand is an <b>exact import</b>, bundled along the folder hierarchy — thick bundles = coupled modules, <span style="color:var(--untested)">amber strands = dependency cycles</span>. Hover a file or folder arc to trace its wiring; click a file to focus. Inferred call edges are deliberately not drawn.</p>'
+          + '<p><b>Dependencies.</b> Select one area to see only what imports it and what it imports, with permanent relationship counts. The all-file ring remains an optional expert trace.</p>'
           + '<p><b>Freshness.</b> This page is a snapshot (see “built … ago”, top-left). The CLI gate knows true staleness; <code>webway reconcile</code> refreshes.</p>'
-          + '<p><kbd>/</kbd> search · <kbd>Esc</kbd> step back · <kbd>#focus=…</kbd> links are shareable.</p>'
+          + '<p><kbd>/</kbd> search · <kbd>Esc</kbd> return to the originating section · <kbd>#flows</kbd> and <kbd>#focus=…</kbd> links are shareable.</p>'
           + '</div>'
         overlay.classList.add('open')
       }
@@ -1154,7 +2253,7 @@
         if (b && ix.byId.has(b.dataset.goto)) { closeOverlay(); focusOn(b.dataset.goto) }
       })
       $('cyclesRow').addEventListener('click', openCycles)
-      $('cyclesRow').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') openCycles() })
+      $('cyclesRow').addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openCycles() } })
       $('helpBtn').addEventListener('click', openHelp)
 
       // ---------- global keys ----------
@@ -1162,9 +2261,11 @@
         if (ev.key === '/' && ev.target !== search && ev.target.tagName !== 'INPUT') { ev.preventDefault(); search.focus(); return }
         if (ev.key !== 'Escape' || ev.target.tagName === 'INPUT') return
         if (overlay.classList.contains('open')) { closeOverlay(); return }
-        if (mode === 'wiring') { showMap(); return }
-        if (mode === 'focus') { tmRoot = TREE; showMap() }
-        else if (tmRoot && tmRoot.parent) {
+        if (mode === 'wiring') { showDependencies(); return }
+        if (mode === 'flows' || mode === 'risk' || mode === 'dependencies') { showOverview(); return }
+        if (mode === 'focus') { returnFromFocus(); return }
+        if (mode !== 'map') return // Esc must never pop hidden treemap state or animate a display:none canvas
+        if (tmRoot && tmRoot.parent) {
           const child = tmRoot
           tmRoot = tmRoot.parent
           renderCrumb()
@@ -1172,6 +2273,7 @@
           if (rect) animateZoom(rect, false)
           else drawTreemap()
         }
+        else showRisk()
       })
 
       // one owner for "the stage changed size" — window resizes AND the detail panel sliding in/out
@@ -1181,7 +2283,8 @@
 
       // ---------- boot ----------
       applyTheme((() => { try { return localStorage.getItem('webway-theme') || 'dark' } catch { return 'dark' } })())
-      if (!restoreFromHash()) showMap()
+      if (!restoreFromHash()) showOverview()
+      document.body.dataset.viewerReady = 'true'
     </script>
   </body>
 </html>

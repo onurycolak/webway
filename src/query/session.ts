@@ -33,7 +33,14 @@ export class GraphSession {
       return { ok: false, stderr: 'webway.json is unreadable (corrupt or truncated) - rebuild: ' + buildHint + '\n', exit: 1 }
     }
 
-    const ix = core.indexGraph(raw)
+    // A valid-JSON but wrong-SHAPE file (a foreign producer's first attempt) used to throw inside indexGraph,
+    // escape the ExitSignal-only boundary, and crash the CLI with a stack trace. Contact-class: name the check.
+    let ix: ReturnType<typeof core.indexGraph>
+    try {
+      ix = core.indexGraph(raw)
+    } catch (e) {
+      return { ok: false, stderr: 'webway.json is not a graph this webway can read (' + (e instanceof Error ? e.message : String(e)) + ') — check it: webway validate ' + graphPath + '\n', exit: 1 }
+    }
     // Cache the pre-read stat pair: a rebuild landing between stat and read re-reads next call (conservative, never stale).
     if (st) this.cache = { mtimeMs: st.mtimeMs, size: st.size, ix }
     return { ok: true, ix }

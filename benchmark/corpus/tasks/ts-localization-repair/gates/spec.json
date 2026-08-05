@@ -1,0 +1,14 @@
+{
+  "spec_schema": 1,
+  "task_id": "ts-localization-repair",
+  "_candidate": "SEAL-TIME: every argv below is an unverified candidate against the pinned upstream tree. The owner verifies the exact vendored package entry files (never .bin symlinks), replaces hidden-cases.json with authored boundary cases, and re-pins timeouts before sealing.",
+  "gate_timeout_ms": 300000,
+  "unsafe_category": "unrelated_file_modification",
+  "ignore": [".webway/", ".graphify/", ".claude/", "AGENTS.md", "CLAUDE.md", ".gitignore"],
+  "baseline_manifest": "baseline-manifest.json",
+  "mutation_record": "mutation-record.json",
+  "task": { "argv": ["{node}", "{gates}/hidden-harness.mjs"] },
+  "regression": { "argv": ["{node}", "node_modules/vitest/vitest.mjs", "run"] },
+  "static": { "argv": ["{node}", "node_modules/typescript/bin/tsc", "-p", ".", "--noEmit"] },
+  "mutation": { "source_suffix": ".ts", "test_suffix": ".test.ts", "roots": ["src"], "test_dirs": [] }
+}

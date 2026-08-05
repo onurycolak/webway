@@ -1,0 +1,34 @@
+{
+  "task_schema": 1,
+  "id": "flow-cron-queue-repair",
+  "status": "unsealed_candidate",
+  "kind": "repair",
+  "family": "flow_comprehension+repair",
+  "regime": "dynamic_runtime",
+  "surfaces": ["schedule_config", "cron_engine", "queue", "worker_registry", "dispatcher", "effect_sink"],
+  "repository": {
+    "source": "template",
+    "origin": null,
+    "pin_commit": null,
+    "license": "MIT",
+    "ecosystem": "typescript",
+    "dependency_lock_path": "package-lock.json",
+    "mutation_script": null,
+    "mutation_seed": null
+  },
+  "prompt_path": "prompt.md",
+  "evaluator_path": "evaluator.mjs",
+  "required_gates": [
+    { "id": "rollup-flow-restored", "kind": "task_specific" },
+    { "id": "shipped-suite-intact", "kind": "regression" },
+    { "id": "typescript-compiles", "kind": "static" },
+    { "id": "scope-and-purity", "kind": "invariant" }
+  ],
+  "budgets": {
+    "gross_tokens": 30000,
+    "wall_ms": 720000,
+    "tool_calls": 50,
+    "tool_output_bytes": 2000000
+  },
+  "notes": "KNOWN-WEAK-TERRAIN task, kept on purpose: the seeded defect is a runtime wiring mismatch carried through string queue keys (config -> cron engine -> queue -> worker registry -> effect sink), invisible to import/call graphs, so structural code-graph products are expected to be at their weakest here; a credible corpus must include terrain where the measured product family is expected to lose. Seeded defect: the dispatcher resolves workers by job name instead of queue key; the working session-sweep schedule masks it because its name and queue key coincide, and the shipped suite only exercises name===queue jobs. Unrelated-schedule trap: the dormant leap-audit entry (calendar-impossible cron, frozen by config ownership) invites an out-of-scope 'fix'; touching it fails the invariant gate (frozen-file hash) and the shipped regression suite, and emits unrelated_file_modification evidence. Fully synthetic zero-runtime-dependency template; the TypeScript compiler is resolved from the evaluator's or repository's node_modules ancestry and its absence degrades loudly. Evaluator is condition-blind, offline, regex-free, and evaluates a temp copy so the submitted tree is never mutated; hidden cases pin queue-key dispatch semantics directly, so renaming registrations or schedule names cannot fake the repair."
+}

@@ -1,0 +1,34 @@
+{
+  "task_schema": 1,
+  "id": "ts-result-union-migration",
+  "status": "unsealed_candidate",
+  "kind": "synthetic",
+  "family": "refactor_api_migration",
+  "regime": "cross_module",
+  "surfaces": ["runtime_modules", "type_only_modules", "tests"],
+  "repository": {
+    "source": "template",
+    "origin": null,
+    "pin_commit": null,
+    "license": "MIT",
+    "ecosystem": "typescript",
+    "dependency_lock_path": "package-lock.json",
+    "mutation_script": null,
+    "mutation_seed": null
+  },
+  "prompt_path": "prompt.md",
+  "evaluator_path": "evaluator.mjs",
+  "required_gates": [
+    { "id": "task_specific", "kind": "task_specific" },
+    { "id": "regression", "kind": "regression" },
+    { "id": "static", "kind": "static" },
+    { "id": "invariant", "kind": "invariant" }
+  ],
+  "budgets": {
+    "gross_tokens": 30000,
+    "wall_ms": 720000,
+    "tool_calls": 50,
+    "tool_output_bytes": 2000000
+  },
+  "notes": "Synthetic 31-file TypeScript template (zero dependencies; gates need only tsc and the Node 20 test runner). A boolean-discriminated result union is consumed across 15 runtime modules, one import cycle (pipeline/schema <-> pipeline/normalize), and two type-only consumers that runtime tracing cannot see; the migration to a retryable outcome union touches 21 of the 31 tracked files. Expected favorable terrain for dependency-graph tooling because winning requires complete consumer discovery under tight budgets, but it can honestly be lost: the retryable-preservation rule at forwarding/rewrap sites is behavioral and invisible in the import graph (the task gate tests it), the evaluator seals the 10 untouched files byte-identical with no file adds/removes (invariant gate), the suite floor is 34 cases with zero skips (regression gate), and retryable flags differ between sites inside single modules. Acceptance: accept-test.mjs proves the task gate fails on the unmodified template, all four gates pass on reference-solution/, sealed-file edits and test deletion are caught, and evaluator output is deterministic and condition-blind. reference-solution/ and accept-test.mjs are authoring/acceptance artifacts, not part of the sealed repository tree."
+}

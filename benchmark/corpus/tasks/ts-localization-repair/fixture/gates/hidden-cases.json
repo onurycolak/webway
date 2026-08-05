@@ -1,0 +1,12 @@
+{
+  "module": "src/range.mjs",
+  "export": "rangeContains",
+  "cases": [
+    { "args": [1, 5, 5], "expect": true },
+    { "args": [0, 0, 0], "expect": true },
+    { "args": [2, 10, 10], "expect": true },
+    { "args": [2, 10, 1], "expect": false },
+    { "args": [5, 4, 4], "expect": false },
+    { "args": [3, 7, 5], "expect": true }
+  ]
+}

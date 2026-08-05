@@ -19,7 +19,7 @@ import { GraphSession } from './query/session'
 // serverInfo.version, read once from webway's own package.json.
 const VERSION: string = JSON.parse(fs.readFileSync(path.join(TOOL_DIR, 'package.json'), 'utf8')).version
 
-type Prop = { type: 'string' | 'number' | 'boolean' }
+type Prop = { type: 'string' | 'number' | 'boolean' } | { type: 'array'; items: { type: 'string' } }
 type InputSchema = { type: 'object'; properties: Record<string, Prop>; required: string[]; additionalProperties: false }
 // One source of truth per tool: the wire schema (name/description/inputSchema) + the argv builder. tools/list strips build.
 type Tool = { name: string; description: string; inputSchema: InputSchema; build: (a: Record<string, unknown>) => string[] }
@@ -27,8 +27,9 @@ type Tool = { name: string; description: string; inputSchema: InputSchema; build
 const str: Prop = { type: 'string' }
 const num: Prop = { type: 'number' }
 const bool: Prop = { type: 'boolean' }
+const strings: Prop = { type: 'array', items: { type: 'string' } }
 
-// The curated 10 — read-only query verbs only (no build/open/reconcile: keeps the face side-effect-free and no long
+// The curated read-only operations (no build/open/reconcile: keeps the face side-effect-free and no long
 // call wedges the RPC loop). Argv mapping: positionals for id/q/module; numbers stringified via String(); --json ALWAYS
 // appended so every tool returns the machine envelope; optional flags appended only when truthy.
 const TOOLS: Tool[] = [
@@ -57,6 +58,12 @@ const TOOLS: Tool[] = [
     build: (a) => ['impact', ...(a.staged ? ['--staged'] : []), ...(a.since ? ['--since', a.since as string] : []), ...(a.depth ? ['--depth', String(a.depth)] : []), ...(a.cap ? ['--cap', String(a.cap)] : []), '--json'],
   },
   {
+    name: 'rank',
+    description: 'Changed files ranked by blast importance and tested status — the partition/priority list for a diff or branch. Default: files changed since the graph was built; staged=true for staged; since for a git ref. Precompute once per task and share it; do not re-rank per question.',
+    inputSchema: { type: 'object', properties: { staged: bool, since: str }, required: [], additionalProperties: false },
+    build: (a) => ['rank', ...(a.staged ? ['--staged'] : []), ...(a.since ? ['--since', a.since as string] : []), '--json'],
+  },
+  {
     name: 'node',
     description: 'Facts for one node: file, line, kind, tested tier, importance, degree.',
     inputSchema: { type: 'object', properties: { id: str }, required: ['id'], additionalProperties: false },
@@ -76,13 +83,13 @@ const TOOLS: Tool[] = [
   },
   {
     name: 'dead',
-    description: 'Exported symbols with zero known references — deletion candidates with mandatory caveats (static view only; verify before deleting).',
-    inputSchema: { type: 'object', properties: { module: str }, required: [], additionalProperties: false },
-    build: (a) => ['dead', ...(a.module ? [a.module as string] : []), '--json'],
+    description: 'Exported symbols with zero known references — deletion candidates with mandatory caveats (static view only; verify before deleting). preset=\'next\' excludes Next.js convention-invoked exports (route handlers, page/layout config) that look dead but are framework-called.',
+    inputSchema: { type: 'object', properties: { module: str, preset: str }, required: [], additionalProperties: false },
+    build: (a) => ['dead', ...(a.module ? [a.module as string] : []), ...(a.preset ? ['--preset', a.preset as string] : []), '--json'],
   },
   {
     name: 'cycles',
-    description: 'Dependency cycles (non-trivial SCCs); blast among members is mutual.',
+    description: 'Dependency cycles, split: runtime (value edges — the real init/design hazard; blast among members is mutual) vs type-only-closed (benign type placement, erased at compile time). Returns { runtime, typeOnlyClosed }.',
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
     build: () => ['cycles', '--json'],
   },
@@ -91,6 +98,24 @@ const TOOLS: Tool[] = [
     description: 'Graph summary: files, symbols, edges by kind, untested counts, cycles. Cheap first call to confirm the graph exists and is fresh.',
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
     build: () => ['stats', '--json'],
+  },
+  {
+    name: 'entries',
+    description: 'Evidence-backed application entrypoints plus extraction coverage. Unavailable trigger kinds were not scanned; they are never reported as none. Optional kind filters app_boot/http_route/ui_route/cli_command/schedule/queue_consumer/event_handler/webhook/ci_job.',
+    inputSchema: { type: 'object', properties: { kind: str }, required: [], additionalProperties: false },
+    build: (a) => ['entries', ...(a.kind ? ['--kind', a.kind as string] : []), '--json'],
+  },
+  {
+    name: 'flows',
+    description: 'Known trigger-to-effect application flows, explicit gaps, and extraction coverage. Dependency/import paths are never relabeled as runtime flows.',
+    inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
+    build: () => ['flows', '--json'],
+  },
+  {
+    name: 'context',
+    description: 'One canonical, byte-budgeted task packet: exact node scope or working/staged/since diff scope, structural blast/deps, every in-depth affected test, evidence paths, Flow Atlas coverage, freshness, and explicit omissions. ids are exact graph ids only; no fuzzy or natural-language resolution.',
+    inputSchema: { type: 'object', properties: { ids: strings, staged: bool, since: str, depth: num, budgetBytes: num }, required: ['budgetBytes'], additionalProperties: false },
+    build: (a) => ['context', ...((a.ids as string[] | undefined) ?? []).flatMap((id) => ['--id', id]), ...(a.staged ? ['--staged'] : []), ...(a.since === undefined ? [] : ['--since', a.since as string]), ...(a.depth === undefined ? [] : ['--depth', String(a.depth)]), '--budget-bytes', String(a.budgetBytes), '--json'],
   },
 ]
 
@@ -102,7 +127,7 @@ const ensureSession = (): GraphSession | null => {
   if (session) return session
   if (rootFailure !== null) return null
   try {
-    session = new GraphSession(resolveRoot())
+    session = new GraphSession(resolveRoot()) // resolveRoot accepts a graph-only root (SPEC.md foreign graphs)
     return session
   } catch (e) {
     rootFailure = e instanceof Error ? e.message : String(e)
@@ -111,7 +136,7 @@ const ensureSession = (): GraphSession | null => {
 }
 
 const asRecord = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v)) ? v as Record<string, unknown> : {}
-const typeOk = (t: string, v: unknown): boolean => t === 'string' ? typeof v === 'string' : t === 'number' ? typeof v === 'number' : t === 'boolean' ? typeof v === 'boolean' : true
+const typeOk = (prop: Prop, v: unknown): boolean => prop.type === 'string' ? typeof v === 'string' : prop.type === 'number' ? typeof v === 'number' : prop.type === 'boolean' ? typeof v === 'boolean' : Array.isArray(v) && v.every((item) => typeof item === 'string')
 
 type Rpc = { result: unknown } | { error: { code: number; message: string } }
 
@@ -130,7 +155,8 @@ const toolsCall = (params: unknown): Rpc => {
   }
   for (const [key, val] of Object.entries(args)) {
     const prop = tool.inputSchema.properties[key]
-    if (prop && !typeOk(prop.type, val)) return { error: { code: -32602, message: 'argument ' + key + ' must be a ' + prop.type } }
+    if (!prop) return { error: { code: -32602, message: 'unknown argument: ' + key } }
+    if (!typeOk(prop, val)) return { error: { code: -32602, message: 'argument ' + key + ' must be a ' + prop.type } }
   }
   const sess = ensureSession()
   if (!sess) return { result: { isError: true, content: [{ type: 'text', text: rootFailure + '\n(exit 1)' }] } }

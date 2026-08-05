@@ -6,7 +6,16 @@
 // Bump when the graph shape or extraction semantics change in a way old graphs can't be trusted under.
 // 5->6: meta.cycles (Tarjan SCCs) + weaklyTestedExportedFunctions; importance = code fan-in (test edges excluded).
 // 6->7: exact file->symbol 'uses' edges (named import/re-export specifiers), GEdge.typeOnly + GEdge.reexport, GNode.endLine (symbols), NewExpression calls, importance = distinct dependent code files.
+// 7 additive (0.6.0, no bump): meta.runtimeCycles = SCCs over value edges only; meta.cycles keeps the full-graph
+// SCCs (compile-time mutuality). Old v7 graphs lack the key; consumers fall back to meta.cycles.
 export const SCHEMA_VERSION = 7
+
+const LOWER_HEX = '0123456789abcdef'
+export const isGitBlobSha = (value: unknown): value is string => {
+  if (typeof value !== 'string' || value.length !== 40) return false
+  for (const char of value) if (!LOWER_HEX.includes(char)) return false
+  return true
+}
 
 export type NodeKind = 'file' | 'function' | 'class' | 'const' | 'test'
 export type EdgeKind = 'imports' | 'uses' | 'calls' | 'tests' | 'wires'

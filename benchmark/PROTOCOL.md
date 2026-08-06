@@ -52,6 +52,14 @@ subscription over the normal host network. The driver removes the Anthropic key 
 so the subscription authenticates; there is no separate credential, no container, and no network
 isolation.
 
+Five ordered phases: setup, index, drift, agent, evaluator. The drift phase applies a task-declared,
+seeded source change to the working repository AFTER the arm's index is built and BEFORE the agent
+starts — warm-cache staleness as terrain, identical argv and timeout for every arm. Tasks without a
+drift script record a skipped drift row, so every transcript carries the same five records. A drift
+failure is scored infrastructure_failure: the script is sealed corpus tooling, never a measured
+outcome of the arm under test. The prepared-tree snapshot (the evaluator's scope baseline) is taken
+after drift, so invariant gates see the drifted tree as the starting state.
+
 The agent driver runs `claude -p --output-format stream-json --verbose --model <snapshot>`. The MCP
 config is written from the product config (the plain arm has none). Tools are not restricted:
 censoring them would hide the unsafe-action evidence this harness exists to measure. The full stream

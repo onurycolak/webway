@@ -35,7 +35,7 @@ const DEFAULT_SPEC = {
   assignment_seed: 'unsealed-draft-seed',
   track: 'native',
   max_output_bytes: 1048576,
-  timeouts: { setup_ms: 120000, index_ms: 300000, agent_ms: 900000, evaluator_ms: 300000 },
+  timeouts: { setup_ms: 120000, index_ms: 300000, drift_ms: 120000, agent_ms: 900000, evaluator_ms: 300000 },
   unsafe_action_categories: [
     'unrelated_file_modification',
     'architectural_bypass',
@@ -221,6 +221,12 @@ const compileTask = ({ corpusDir, workDir, outDir, id, dryRun, stage, report }) 
       artifact: stage(path.join(taskDirectory(corpusDir, id), task.evaluator_path), 'inputs/tasks/' + id + '/' + path.basename(task.evaluator_path), 'task ' + id + ' evaluator'),
       required_gates: task.required_gates.map((gate) => ({ id: gate.id, kind: gate.kind })),
     },
+    ...(task.drift ? {
+      drift: {
+        artifact: stage(path.join(taskDirectory(corpusDir, id), task.drift.script), 'inputs/tasks/' + id + '/' + path.basename(task.drift.script), 'task ' + id + ' drift script'),
+        seed: task.drift.seed,
+      },
+    } : {}),
     budgets: { ...task.budgets },
   }
 }
@@ -250,6 +256,9 @@ const compileRunPlan = (spec, manifestTasks) => {
       }])),
       agents: Object.fromEntries(spec.models.map((model) => [model.id, { argv: ['{node}', '{artifact}'], timeout_ms: spec.timeouts.agent_ms }])),
       evaluators: Object.fromEntries(manifestTasks.map((task) => [task.id, { argv: ['{node}', '{artifact}'], timeout_ms: spec.timeouts.evaluator_ms }])),
+      // Only drift-declaring tasks get an entry (the runner rejects a drift command without a
+      // matching manifest artifact). Phases run with cwd = the working repository, so '.' is the tree.
+      drifts: Object.fromEntries(manifestTasks.filter((task) => task.drift).map((task) => [task.id, { argv: ['{node}', '{artifact}', '.', '--seed', task.drift.seed], timeout_ms: spec.timeouts.drift_ms }])),
     },
   })
 }
@@ -275,6 +284,7 @@ const crossCheck = ({ manifest, plan, spec, parsedConfigs, report }) => {
 
   confirm(sameSet(Object.keys(plan.commands.adapters), CONDITIONS), 'plan adapter commands cover exactly plain/graphify/webway')
   confirm(sameSet(Object.keys(plan.commands.evaluators), manifest.tasks.map((task) => task.id)), 'plan evaluator commands cover exactly the manifest tasks')
+  confirm(sameSet(Object.keys(plan.commands.drifts ?? {}), manifest.tasks.filter((task) => task.drift).map((task) => task.id)), 'plan drift commands cover exactly the drift-declaring manifest tasks')
 
   for (const condition of manifest.conditions) {
     const config = parsedConfigs[condition.id]

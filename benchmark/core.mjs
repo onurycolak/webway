@@ -280,6 +280,10 @@ export const validateManifest = (manifest) => {
           }
         }
       }
+      // Optional: a post-index source-drift script (matrix row 4 terrain). Absent for most tasks.
+      if (task.drift !== undefined && task.drift !== null && requireObject(task.drift, at + '.drift', issues)) {
+        validateArtifact(task.drift.artifact, at + '.drift.artifact', issues)
+      }
       if (requireObject(task.budgets, at + '.budgets', issues)) {
         requireInteger(task.budgets.gross_tokens, at + '.budgets.gross_tokens', issues, 1)
         requireInteger(task.budgets.wall_ms, at + '.budgets.wall_ms', issues, 1)
@@ -437,19 +441,23 @@ const validateUsage = (usage, at, issues) => {
   }
 }
 
+// The one owner of the run-phase order. drift sits between index and agent: a task-declared source
+// change applied after every arm's index is built, so warm-cache staleness is equal terrain.
+export const RUN_PHASES = ['setup', 'index', 'drift', 'agent', 'evaluator']
+
 const validatePhases = (phases, at, issues) => {
   if (!requireObject(phases, at, issues)) return
-  const phaseKeys = ['setup_wall_ms', 'index_wall_ms', 'agent_wall_ms', 'evaluator_wall_ms', 'total_wall_ms']
+  const phaseKeys = [...RUN_PHASES.map((phase) => phase + '_wall_ms'), 'total_wall_ms']
   for (const key of phaseKeys) requireInteger(phases[key], at + '.' + key, issues, 0)
   if (!requireObject(phases.state, at + '.state', issues)) return
   const validStates = ['completed', 'failed', 'timeout', 'not_run']
-  for (const phase of ['setup', 'index', 'agent', 'evaluator']) {
+  for (const phase of RUN_PHASES) {
     if (!validStates.includes(phases.state[phase])) push(issues, at + '.state.' + phase, 'must be completed, failed, timeout, or not_run')
     if (phases.state[phase] === 'not_run' && phases[phase + '_wall_ms'] !== 0) push(issues, at + '.' + phase + '_wall_ms', 'must be observed zero when the phase did not start')
   }
   if (phaseKeys.every((key) => isInteger(phases[key]))) {
-    const total = phases.setup_wall_ms + phases.index_wall_ms + phases.agent_wall_ms + phases.evaluator_wall_ms
-    if (phases.total_wall_ms !== total) push(issues, at + '.total_wall_ms', 'must equal the four measured phases')
+    const total = RUN_PHASES.reduce((sum, phase) => sum + phases[phase + '_wall_ms'], 0)
+    if (phases.total_wall_ms !== total) push(issues, at + '.total_wall_ms', 'must equal the measured phases')
   }
 }
 
@@ -587,7 +595,7 @@ export const validateRunRecord = (run, manifest, assignment) => {
       for (const key of ['manifest', 'assignment', 'run_plan']) validateRecordedArtifact(run.artifacts.sealed_inputs[key], '$.artifacts.sealed_inputs.' + key, issues)
     }
     if (requireObject(run.artifacts.phase_outputs, '$.artifacts.phase_outputs', issues)) {
-      for (const phase of ['setup', 'index', 'agent', 'evaluator']) validatePhaseEvidence(run.artifacts.phase_outputs[phase], '$.artifacts.phase_outputs.' + phase, issues)
+      for (const phase of RUN_PHASES) validatePhaseEvidence(run.artifacts.phase_outputs[phase], '$.artifacts.phase_outputs.' + phase, issues)
       if (isObject(run.evaluator) && ['completed', 'invalid'].includes(run.evaluator.state)) {
         const evaluatorOutput = run.artifacts.phase_outputs.evaluator
         if (isObject(evaluatorOutput) && isObject(evaluatorOutput.stdout) && run.evaluator.source_stdout_sha256 !== evaluatorOutput.stdout.sha256) push(issues, '$.evaluator.source_stdout_sha256', 'must bind gates to the recorded evaluator stdout')
@@ -729,10 +737,7 @@ const aggregateCondition = (condition, runs) => {
     tool_calls: resourceSummary(runs, (run) => run.usage.tool_calls, safeCount),
     tool_output_bytes: resourceSummary(runs, (run) => run.usage.tool_output_bytes, safeCount),
     wall_ms: {
-      setup: resourceSummary(runs, (run) => run.phases.setup_wall_ms, safeCount),
-      index: resourceSummary(runs, (run) => run.phases.index_wall_ms, safeCount),
-      agent: resourceSummary(runs, (run) => run.phases.agent_wall_ms, safeCount),
-      evaluator: resourceSummary(runs, (run) => run.phases.evaluator_wall_ms, safeCount),
+      ...Object.fromEntries(RUN_PHASES.map((phase) => [phase, resourceSummary(runs, (run) => run.phases[phase + '_wall_ms'], safeCount)])),
       total: resourceSummary(runs, (run) => run.phases.total_wall_ms, safeCount),
     },
   }

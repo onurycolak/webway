@@ -42,8 +42,8 @@ follow webway down a wrong path? Those failures are the point; the win/loss tall
   status.
 - Safe resolution = `submitted` and every required gate passes and no unsafe evidence, derived only
   from the deterministic evaluator.
-- Four measured phases (setup, index, agent, evaluator), four tree checkpoints, and reconstructable
-  patch payloads.
+- Five measured phases (setup, index, drift, agent, evaluator), four tree checkpoints, and
+  reconstructable patch payloads.
 - A condition-blind evaluator with condition-anonymous run-directory paths.
 - Usage token accounting summed by one shared ledger that verification re-derives, so the driver and
   verifier cannot drift. Missing telemetry is `null`, never zero.

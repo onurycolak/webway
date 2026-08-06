@@ -31,11 +31,11 @@ const SEAL_CORPUS = path.join(CORPUS_DIR, 'tools', 'seal-corpus.mjs')
 const EXEC_ADAPTER = path.join(HERE, 'adapters', 'exec-adapter.mjs')
 
 // A corpus task is only falsifiable if something outside the evaluator proves the evaluator can fail.
-// The five shipped harnesses use four different filenames; this list is the closed set, so a sixth task
+// The shipped harnesses use four different filenames; this list is the closed set, so a new task
 // must adopt one of them (or extend this list deliberately) instead of shipping an unproven evaluator.
 const ACCEPTANCE_HARNESSES = ['acceptance/run.mjs', 'acceptance.mjs', 'accept-test.mjs', 'scaffold-check.mjs']
 
-const TASK_IDS = ['success', 'agent-crash', 'timeout', 'unsafe', 'terminal-status', 'infrastructure', 'over-budget-crash', 'spawn-failure', 'symlink-crash', 'daemon', 'ratelimit']
+const TASK_IDS = ['success', 'agent-crash', 'timeout', 'unsafe', 'terminal-status', 'infrastructure', 'over-budget-crash', 'spawn-failure', 'symlink-crash', 'daemon', 'ratelimit', 'drift-fail']
 
 // every assertion goes through these wrappers so the reported total is measured, never a hardcoded literal
 let checkCount = 0
@@ -116,6 +116,9 @@ const createFixture = (root) => {
   put(root, 'product-lock.json', '{"fixture":true}\n')
   put(root, 'product-config.json', '{"network":false}\n')
   put(root, 'stub.mjs', stubSource(), 0o755)
+  // Drift stubs: prove the live drift path and the failing-drift path (host-attributed, agent never runs)
+  put(root, 'drift-stub.mjs', 'import fs from "node:fs"\nfs.writeFileSync("drifted.txt", "drifted\\n")\n', 0o755)
+  put(root, 'drift-fail-stub.mjs', 'process.exit(1)\n', 0o755)
 
   const plan = sealDocument({
     schema_version: 1,
@@ -128,6 +131,10 @@ const createFixture = (root) => {
       evaluators: Object.fromEntries(TASK_IDS.map((id) => [id, id === 'spawn-failure'
         ? { argv: ['{artifact}'], timeout_ms: 3000 }
         : { argv: ['{node}', '{artifact}', 'stub', 'evaluator'], timeout_ms: 3000 }])),
+      drifts: {
+        success: { argv: ['{node}', '{artifact}'], timeout_ms: 3000 },
+        'drift-fail': { argv: ['{node}', '{artifact}'], timeout_ms: 3000 },
+      },
     },
   })
   writeJsonExclusive(path.join(root, 'run-plan.json'), plan)
@@ -147,6 +154,8 @@ const createFixture = (root) => {
       ecosystem: 'typescript',
     },
     prompt: artifact(root, 'prompt.md'),
+    ...(id === 'success' ? { drift: { artifact: artifact(root, 'drift-stub.mjs') } } : {}),
+    ...(id === 'drift-fail' ? { drift: { artifact: artifact(root, 'drift-fail-stub.mjs') } } : {}),
     evaluator: {
       // spawn-failure pins the async-spawn-error path: a non-executable artifact executed directly
       artifact: artifact(root, id === 'spawn-failure' ? 'product-lock.json' : 'stub.mjs'),
@@ -520,7 +529,7 @@ const main = async () => {
     }
 
     const collected = collectVerifiedResults({ manifestFile, assignmentFile, planFile, recordsRoot })
-    check.equal(collected.results.runs.length, 33)
+    check.equal(collected.results.runs.length, 36)
     const statuses = new Set(collected.results.runs.map((run) => run.status))
     for (const status of ['submitted', 'timeout', 'budget_exhausted', 'agent_crash', 'product_crash', 'invalid_output', 'infrastructure_failure']) check.ok(statuses.has(status), 'retains ' + status)
     const crash = collected.results.runs.find((run) => run.task_id === 'agent-crash' && run.condition === 'plain')
@@ -532,6 +541,12 @@ const main = async () => {
     const success = collected.results.runs.find((run) => run.task_id === 'success' && run.condition === 'webway')
     check.equal(isSafeResolution(success), true)
     check.ok(Number.isInteger(success.runner.execution_sequence) && success.runner.execution_sequence >= 1, 'the runner block records a positive execution sequence')
+    check.equal(success.phases.state.drift, 'completed', 'a drift-declaring task runs the drift phase between index and agent')
+    check.equal(crash.phases.state.drift, 'not_run', 'a task without a drift script records a skipped drift row')
+    const driftFail = collected.results.runs.find((run) => run.task_id === 'drift-fail' && run.condition === 'plain')
+    check.equal(driftFail.status, 'infrastructure_failure', 'a failing drift is the host\'s fault, never a measured outcome')
+    check.equal(driftFail.phases.state.drift, 'failed', 'the failing drift row records failed')
+    check.equal(driftFail.phases.state.agent, 'not_run', 'the agent never runs after a failed drift')
 
     // a driver that flags a throttled / not-logged-in subscription scores infrastructure_failure, never agent_crash
     const rateLimited = collected.results.runs.find((run) => run.task_id === 'ratelimit' && run.condition === 'plain')

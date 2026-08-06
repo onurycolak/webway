@@ -11,6 +11,7 @@ import {
   expectedRuns,
   readJson,
   sealDocument,
+  RUN_PHASES,
   sha256Bytes,
   sha256File,
   treePatch,
@@ -24,7 +25,8 @@ import {
 import { createExecutor, killProcessTree } from './executors.mjs'
 import { summarizeEventsText } from './drivers/usage-ledger.mjs'
 
-const PHASES = ['setup', 'index', 'agent', 'evaluator']
+// Tasks without a drift script get a skipped drift record (same five-row transcript for every run).
+const PHASES = RUN_PHASES
 // after the phase process exits, wait at most this long for 'close' before settling with the captured streams
 const EXIT_SETTLE_GRACE_MS = 2000
 const compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0
@@ -93,6 +95,7 @@ export const verifySelectedInputs = (manifest, manifestFile, planned) => {
     repository,
     prompt: verifyArtifact(base, task.prompt, 'task prompt'),
     evaluator: verifyArtifact(base, task.evaluator.artifact, 'task evaluator'),
+    drift: task.drift ? verifyArtifact(base, task.drift.artifact, 'task drift script') : null,
     adapter: verifyArtifact(base, condition.adapter, 'condition adapter'),
     productLock: verifyArtifact(base, condition.product.dependency_lock, 'product dependency lock'),
     productConfig: verifyArtifact(base, condition.product.config, 'product configuration'),
@@ -148,6 +151,23 @@ export const validateRunPlan = (plan, manifest, assignment, rawHashes) => {
     if (!isObject(command)) fail('run plan is missing evaluator command for ' + task.id)
     validateArgv(command.argv, 'evaluators.' + task.id)
     if (!isInteger(command.timeout_ms) || command.timeout_ms < 1) fail('evaluator timeout must be a positive integer')
+  }
+  // Drift commands exist for exactly the tasks that declare a drift artifact — a drift command
+  // without a manifest artifact (or the reverse) is a sealed-inputs mismatch.
+  const drifts = plan.commands.drifts ?? {}
+  if (!isObject(drifts)) fail('run plan commands.drifts must be an object when present')
+  for (const key of Object.keys(drifts)) {
+    if (!manifest.tasks.some((task) => task.id === key)) fail('run plan declares a drift command for unknown task ' + key)
+  }
+  for (const task of manifest.tasks) {
+    const command = drifts[task.id]
+    if (task.drift) {
+      if (!isObject(command)) fail('run plan is missing drift command for ' + task.id)
+      validateArgv(command.argv, 'drifts.' + task.id)
+      if (!isInteger(command.timeout_ms) || command.timeout_ms < 1) fail('drift timeout must be a positive integer')
+    } else if (command !== undefined) {
+      fail('run plan declares a drift command for ' + task.id + ' but the manifest task has no drift artifact')
+    }
   }
   return plan
 }
@@ -484,6 +504,7 @@ const executeRunUnlocked = async ({ manifestFile, assignmentFile, planFile, runI
   const commandSpecs = {
     setup: { ...plan.commands.adapters[planned.condition].setup, artifact: selected.adapter },
     index: { ...plan.commands.adapters[planned.condition].index, artifact: selected.adapter },
+    ...(selected.drift ? { drift: { ...plan.commands.drifts[planned.task_id], artifact: selected.drift } } : {}),
     agent: { ...plan.commands.agents[planned.model_id], artifact: selected.agent },
     evaluator: { ...plan.commands.evaluators[planned.task_id], artifact: selected.evaluator },
   }
@@ -499,6 +520,15 @@ const executeRunUnlocked = async ({ manifestFile, assignmentFile, planFile, runI
   let submittedSnapshot = null
   let submittedHash = null
 
+  // Sealed corpus tooling: a drift failure is the host's fault (infrastructure), never a measured
+  // outcome of the arm under test. Runs after index so every arm faces equal staleness, and with
+  // the condition-blind evaluator environment — a drift script must not know which arm it serves.
+  const runDrift = async () => {
+    if (!selected.drift) return true
+    outcomes.drift = await executorPhase('drift', resolveCommand(commandSpecs.drift, selected.drift), commandSpecs.drift.timeout_ms, evaluatorEnvironment)
+    return !outcomes.drift.timed_out && outcomes.drift.error === null && completed(outcomes.drift)
+  }
+
   outcomes.setup = await executorPhase('setup', resolveCommand(commandSpecs.setup, selected.adapter), commandSpecs.setup.timeout_ms, environment)
   if (outcomes.setup.timed_out) status = 'timeout'
   else if (!completed(outcomes.setup)) status = outcomes.setup.error === null ? 'product_crash' : 'infrastructure_failure'
@@ -508,6 +538,7 @@ const executeRunUnlocked = async ({ manifestFile, assignmentFile, planFile, runI
     if (outcomes.index.timed_out) status = 'timeout'
     else if (outcomes.index.error !== null) status = 'infrastructure_failure'
     else if (!completed(outcomes.index)) status = 'product_crash'
+    else if (!(await runDrift())) status = 'infrastructure_failure'
     else {
       fs.cpSync(repository, prepared, { recursive: true, dereference: false, errorOnExist: true })
       preparedSnapshot = treeSnapshot(prepared)
@@ -613,10 +644,7 @@ const executeRunUnlocked = async ({ manifestFile, assignmentFile, planFile, runI
   }
 
   const phases = {
-    setup_wall_ms: outcomes.setup.wall_ms,
-    index_wall_ms: outcomes.index.wall_ms,
-    agent_wall_ms: outcomes.agent.wall_ms,
-    evaluator_wall_ms: outcomes.evaluator.wall_ms,
+    ...Object.fromEntries(PHASES.map((phase) => [phase + '_wall_ms', outcomes[phase].wall_ms])),
     total_wall_ms: PHASES.reduce((sum, phase) => sum + outcomes[phase].wall_ms, 0),
     state: Object.fromEntries(PHASES.map((phase) => [phase, phaseState(outcomes[phase])])),
   }
@@ -804,11 +832,12 @@ export const verifyRunDirectory = (runDirectory, record, manifest, assignment, r
     verifyRecordedArtifact(runDirectory, record.artifacts.phase_outputs[phase].stderr, phase + ' stderr')
   }
   const transcriptRows = fs.readFileSync(transcriptFile, 'utf8').split('\n').filter((line) => line.length > 0).map((line) => JSON.parse(line))
-  if (transcriptRows.length !== PHASES.length || transcriptRows.some((row, index) => row.phase !== PHASES[index])) fail('transcript must contain the four ordered phase records')
+  if (transcriptRows.length !== PHASES.length || transcriptRows.some((row, index) => row.phase !== PHASES[index])) fail('transcript must contain the five ordered phase records')
   const derivedPhases = { state: {} }
   const expectedCommands = {
     setup: resolveCommand(plan.commands.adapters[record.condition].setup, selected.adapter),
     index: resolveCommand(plan.commands.adapters[record.condition].index, selected.adapter),
+    ...(selected.drift ? { drift: resolveCommand(plan.commands.drifts[record.task_id], selected.drift) } : {}),
     agent: resolveCommand(plan.commands.agents[record.model_id], selected.agent),
     evaluator: resolveCommand(plan.commands.evaluators[record.task_id], selected.evaluator),
   }
@@ -876,6 +905,9 @@ export const verifyRunDirectory = (runDirectory, record, manifest, assignment, r
   else if (phase.index.timed_out) derivedStatus = 'timeout'
   else if (phase.index.error !== null) derivedStatus = 'infrastructure_failure'
   else if (phase.index.exit_code !== 0) derivedStatus = 'product_crash'
+  // Sealed corpus tooling: any started-but-unsuccessful drift (including its timeout) is the
+  // host's fault. A skipped drift row (started false, exit_code null) falls through.
+  else if (phase.drift.timed_out || phase.drift.error !== null || (phase.drift.started && phase.drift.exit_code !== 0)) derivedStatus = 'infrastructure_failure'
   else if (phase.agent.timed_out) derivedStatus = 'timeout'
   else if (phase.agent.error !== null) derivedStatus = 'infrastructure_failure'
   else if (phase.agent.exit_code !== 0) derivedStatus = 'agent_crash'

@@ -8,13 +8,15 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { sha256File, treeSha256, treeSnapshot } from '../../core.mjs'
+import { canonicalJson, sha256Bytes, sha256File, treeSnapshot } from '../../core.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_CORPUS_DIR = path.join(HERE, '..')
 const DEFAULT_WORK_DIR = path.join(HERE, '..', '..', '..', 'benchmark-work')
 const GIT_TIMEOUT_MS = 300000
-const MUTATE_TIMEOUT_MS = 120000
+// A mutation script may build a kill matrix (tests x mutants of single-file suite runs), not just edit files.
+const MUTATE_TIMEOUT_MS = 1800000
+const INSTALL_TIMEOUT_MS = 600000
 
 export const CORPUS_TASK_IDS_SEPARATOR = '::'
 export const REQUIRED_GATE_KINDS = ['task_specific', 'regression', 'static', 'invariant']
@@ -206,6 +208,19 @@ export const validateTaskManifest = (corpusDir, id) => {
     }
   }
 
+  // Optional post-index drift (matrix row 4): the runner applies this script to the working repo
+  // AFTER every arm builds its index, so any index is equally stale across treatments.
+  if (task.drift !== undefined && task.drift !== null) {
+    if (!isPlainObject(task.drift)) {
+      push('drift', 'must be an object when present')
+    } else {
+      const script = isNonEmptyString(task.drift.script) ? containedPath(root, task.drift.script) : null
+      if (script === null) push('drift.script', 'must be a task-relative path inside the task directory')
+      else if (!fs.existsSync(script) || !fs.statSync(script).isFile()) push('drift.script', 'file is missing: ' + task.drift.script)
+      if (!isNonEmptyString(task.drift.seed)) push('drift.seed', 'must be a non-empty string')
+    }
+  }
+
   if (!isPlainObject(task.budgets)) {
     push('budgets', 'must be an object')
   } else {
@@ -267,6 +282,19 @@ const commandAvailable = (argv) => {
 
 const firstLine = (value) => String(value ?? '').split('\n')[0]
 
+// Remove every symlink under a directory tree (npm's .bin launchers, nested or top-level).
+const stripSymlinks = (root) => {
+  if (!fs.existsSync(root)) return
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const abs = path.join(root, entry.name)
+    if (entry.isSymbolicLink()) fs.rmSync(abs, { force: true })
+    else if (entry.isDirectory()) stripSymlinks(abs)
+  }
+}
+// Failure detail wants the LAST line: fail() writes its message immediately before exiting, so
+// earlier stderr lines are progress notes that would mask the real error.
+const lastLine = (value) => String(value ?? '').split('\n').filter((line) => line.trim() !== '').pop() ?? ''
+
 const fetchOne = (corpusDir, workDir, id) => {
   const task = readTaskManifest(corpusDir, id)
   const repository = task.repository
@@ -290,7 +318,7 @@ const fetchOne = (corpusDir, workDir, id) => {
     : ['git', 'clone', '--quiet', repository.origin, destination]
   const failStep = (step, result) => {
     fs.rmSync(destination, { recursive: true, force: true })
-    const detail = result.error ? result.error.message : firstLine(result.stderr)
+    const detail = result.error ? result.error.message : lastLine(result.stderr)
     throw new Error(id + ': ' + step + ' failed: ' + detail)
   }
   process.stdout.write('fetch ' + id + ' via ' + cloneArgv[0] + ' from ' + repository.origin + '\n')
@@ -306,21 +334,37 @@ const fetchOne = (corpusDir, workDir, id) => {
     throw new Error(id + ': HEAD ' + actual + ' does not equal the pinned commit ' + repository.pin_commit)
   }
   fs.rmSync(path.join(destination, '.git'), { recursive: true, force: true })
+  // npm-locked upstreams get a pinned install BEFORE mutation: a mutation script may run the suite,
+  // and the suite needs node_modules. Other ecosystems must bring their own install step.
+  if (path.basename(repository.dependency_lock_path) === 'package-lock.json') {
+    process.stdout.write('install ' + id + ' via npm ci\n')
+    const installed = spawnSync('npm', ['ci', '--no-audit', '--no-fund'], { cwd: destination, shell: false, encoding: 'utf8', timeout: INSTALL_TIMEOUT_MS, killSignal: 'SIGKILL' })
+    if (installed.error || installed.status !== 0) failStep('npm ci', installed)
+    // The runner hard-rejects sealed trees containing symlinks, and npm creates .bin launcher
+    // symlinks. Gates invoke real package entry files (never .bin), so stripping every symlink
+    // under node_modules yields the symlink-free vendored tree the task notes require.
+    stripSymlinks(path.join(destination, 'node_modules'))
+  }
   if (repository.mutation_script !== null) {
     const script = path.join(taskDirectory(corpusDir, id), repository.mutation_script)
     const argv = [process.execPath, script, destination]
-    if (repository.mutation_seed !== null) argv.push(String(repository.mutation_seed))
+    // The mutation-script argv contract is owned by the tasks: node mutate.mjs <tree> [--seed s]
+    if (repository.mutation_seed !== null) argv.push('--seed', String(repository.mutation_seed))
     const mutated = spawnSync(argv[0], argv.slice(1), { shell: false, encoding: 'utf8', timeout: MUTATE_TIMEOUT_MS, killSignal: 'SIGKILL' })
     if (mutated.error || mutated.status !== 0) {
       // keep the tree for inspection: a failed mutation is a task defect the author must see
-      throw new Error(id + ': mutation script failed (tree left unhashed at ' + destination + '): ' + (mutated.error ? mutated.error.message : firstLine(mutated.stderr)))
+      throw new Error(id + ': mutation script failed (tree left unhashed at ' + destination + '): ' + (mutated.error ? mutated.error.message : lastLine(mutated.stderr)))
     }
   }
   const lock = path.join(destination, repository.dependency_lock_path)
   if (!fs.existsSync(lock) || !fs.statSync(lock).isFile()) {
     throw new Error(id + ': dependency lock is missing after fetch/mutation: ' + repository.dependency_lock_path)
   }
-  const irregular = treeSnapshot(destination).filter((entry) => entry.type === 'symlink' || entry.type === 'special')
+  // ONE hash quantity everywhere: the whole tree, node_modules included — the same bytes
+  // seal-corpus stages and the runner re-hashes. Symlink freedom is enforced (not skipped):
+  // the install step strips node_modules symlinks, so any survivor here is a real defect.
+  const sourceEntries = treeSnapshot(destination)
+  const irregular = sourceEntries.filter((entry) => entry.type === 'symlink' || entry.type === 'special')
   if (irregular.length > 0) {
     throw new Error(id + ': fetched tree contains symlinks or special files (sealed repositories must not): ' + irregular.map((entry) => entry.path).join(', '))
   }
@@ -330,7 +374,7 @@ const fetchOne = (corpusDir, workDir, id) => {
     pin_commit: repository.pin_commit,
     mutation_script: repository.mutation_script,
     mutation_seed: repository.mutation_seed,
-    tree_sha256: treeSha256(destination),
+    tree_sha256: sha256Bytes(canonicalJson(sourceEntries)),
     dependency_lock_path: repository.dependency_lock_path,
     dependency_lock_sha256: sha256File(lock),
     tool: 'fetch-repos.mjs',

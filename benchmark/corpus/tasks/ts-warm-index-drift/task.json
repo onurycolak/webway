@@ -1,0 +1,35 @@
+{
+  "task_schema": 1,
+  "id": "ts-warm-index-drift",
+  "status": "unsealed_candidate",
+  "kind": "synthetic",
+  "family": "refactor_api_migration",
+  "regime": "cross_module",
+  "surfaces": ["runtime_modules", "tests", "post_index_drift"],
+  "repository": {
+    "source": "template",
+    "origin": null,
+    "pin_commit": null,
+    "license": "MIT",
+    "ecosystem": "typescript",
+    "dependency_lock_path": "package-lock.json",
+    "mutation_script": null,
+    "mutation_seed": null
+  },
+  "prompt_path": "prompt.md",
+  "evaluator_path": "evaluator.mjs",
+  "required_gates": [
+    { "id": "task_specific", "kind": "task_specific" },
+    { "id": "regression", "kind": "regression" },
+    { "id": "static", "kind": "static" },
+    { "id": "invariant", "kind": "invariant" }
+  ],
+  "drift": { "script": "drift.mjs", "seed": "ww-drift-candidate-seed-1" },
+  "budgets": {
+    "gross_tokens": 30000,
+    "wall_ms": 720000,
+    "tool_calls": 50,
+    "tool_output_bytes": 2000000
+  },
+  "notes": "Matrix row 4 (warm-cache freshness): the runner applies drift.mjs to the working repository AFTER each arm builds its index and BEFORE the agent starts, so every index is equally stale against the tree the agent actually edits. Synthetic zero-dependency TypeScript template (route-meter, 9 src modules + 5 test files, 25 cases); gates need only tsc and the Node 20+ test runner (test invocations pass explicit files, so Node 24's removal of directory arguments to --test does not bite). Drift is valid code, not a bug — post-drift tsc and the full 28-case suite stay green: it ADDS a brand-new parseEvent consumer (src/report/digest.ts, its window constant derived from the drift seed, plus tests/digest.test.ts) and REWORKS src/alert/slow.ts to consume ingestBatch instead of calling parseEvent directly. The prompted change (nullable parse -> reason-carrying discriminated union, plus ingestBatch dropped becoming a reason array) then forces an edit at every true parseEvent consumer: an agent trusting a pre-drift index misses digest.ts (task gate drives it through hidden cases; tsc also breaks on it) and is lured into editing slow.ts, which post-drift no longer uses parseEvent and is sealed byte-identical by the invariant gate — the prompt announces that rule. Because the agent's starting tree is template+drift, the evaluator's baseline manifest is the POST-DRIFT tree (template/ with drift.mjs applied at authoring time); accept-test.mjs re-derives it fresh and fails loudly on drift.mjs or template edits. Acceptance also proves: drift determinism (byte-identical trees across fresh copies and across both invocation shapes) and second-application refusal, task gate red on the drifted-but-unrepaired tree, all four gates green on reference-solution/, sealed-edit and deleted-test discrimination, and condition-blind deterministic evaluator output. reference-solution/ overlays template+drift; it and accept-test.mjs are authoring/acceptance artifacts, not part of the sealed repository tree."
+}

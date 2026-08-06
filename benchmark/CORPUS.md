@@ -29,14 +29,18 @@ mutation seed; public issue wording, ids, and reference patches are removed from
 
 ## Materialized candidates
 
-Five rows exist as authored tasks under `corpus/tasks/`. Three are self-contained templates that run
-now; two are pinned-public and need their upstream repository cloned at the pin before they run.
+Seven rows exist as authored tasks under `corpus/tasks/`. Five are self-contained templates; the two
+pinned-public tasks are materialized — fetched at the pin, dependency-installed, mutation-verified
+(fetch records beside `benchmark-work/repos/`). The two upstreams are deliberately different repos.
+Row 4 uses the runner's drift phase: a seeded source change applied after every arm's index is built.
 
 | Matrix row | Task id | Repository |
 |---|---|---|
-| 1 | `ts-localization-repair` | pinned public, cloned at the pin |
+| 1 | `ts-localization-repair` | typestack/class-validator @ v0.15.1, pinned |
 | 3 | `ts-result-union-migration` | self-contained template |
-| 5 | `ts-impact-test-selection` | pinned public, cloned at the pin |
+| 4 | `ts-warm-index-drift` | self-contained template + drift script |
+| 5 | `ts-impact-test-selection` | graphql/graphql-js @ v17.0.2, pinned |
+| 6 | `flow-http-boundary-repair` | self-contained template |
 | 7 | `flow-cron-queue-repair` | self-contained template |
 | 11 | `dijkstra-negative-control` | self-contained template |
 

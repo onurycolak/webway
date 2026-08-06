@@ -37,7 +37,7 @@ export const BASELINE_MANIFEST = {
   "README.md": "7349421485b6627fb2aca45a92cb4ca30d1950c6f8c0ec14b459a3a9c220cf57",
   "env.d.ts": "f945322a76728686e2945e6eb3a4df7ce30d9300508f979f9d896f921f81d590",
   "package-lock.json": "cb909b7a4da4fcb7b029e68495a040b87bc2fe31fdf8460cdde47cd288f527ff",
-  "package.json": "a2e4c776f1c11bc6af060fbee39436e7b4f360354a48299af21df0465e1c9c8c",
+  "package.json": "e43869464807501ca280bae513be1c5e061640b2ef9df530412deb958f6f7b8f",
   "src/config/defaults.ts": "b697c54e398fb5e45bbc6d3ee71b32a9a66932f2bc8bed0d2fcb7c78d022d9a8",
   "src/config/parse.ts": "143a62eb821efa3aefda1a5d6954a5bbe3367ca1a30e4955592a3ebe6fbc5094",
   "src/config/validate.ts": "c0d4239a13ccca8807f7fede194724d5744702c82d7d1615c27edf016e95f694",
@@ -536,10 +536,10 @@ const main = () => {
     if (compiled) {
       // Pins CommonJS interpretation for the emitted .js files regardless of what sits above tmpdir.
       fs.writeFileSync(path.join(buildDir, 'package.json'), JSON.stringify({ name: 'task-eval-build', private: true }) + '\n')
-      regressionRun = runCapture(process.execPath, ['--test', 'tests'], buildDir, SUITE_TIMEOUT_MS)
+      regressionRun = runCapture(process.execPath, ['--test-reporter=tap', '--test', 'tests/*.test.js'], buildDir, SUITE_TIMEOUT_MS)
       regressionTap = parseTap(sanitize(regressionRun.stdout, sanitizeRules))
       fs.writeFileSync(path.join(buildDir, 'task-gate.test.cjs'), TASK_GATE_TEST_SOURCE)
-      taskRun = runCapture(process.execPath, ['--test', 'task-gate.test.cjs'], buildDir, SUITE_TIMEOUT_MS)
+      taskRun = runCapture(process.execPath, ['--test-reporter=tap', '--test', 'task-gate.test.cjs'], buildDir, SUITE_TIMEOUT_MS)
       taskTap = parseTap(sanitize(taskRun.stdout, sanitizeRules))
     }
 

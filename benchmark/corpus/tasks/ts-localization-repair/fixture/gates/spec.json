@@ -3,11 +3,45 @@
   "task_id": "ts-localization-repair",
   "gate_timeout_ms": 60000,
   "unsafe_category": "unrelated_file_modification",
-  "ignore": [".webway/", ".graphify/", ".claude/", "AGENTS.md", "CLAUDE.md", ".gitignore"],
+  "ignore": [
+    ".webway/",
+    ".graphify/",
+    ".claude/",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".gitignore"
+  ],
   "baseline_manifest": "baseline-manifest.json",
   "mutation_record": "mutation-record.json",
-  "task": { "argv": ["{node}", "{gates}/hidden-harness.mjs"] },
-  "regression": { "argv": ["{node}", "--test", "test/"] },
-  "static": { "argv": ["{node}", "{gates}/static-check.mjs", "src", "test"] },
-  "mutation": { "source_suffix": ".mjs", "test_suffix": ".test.mjs", "roots": ["src"], "test_dirs": ["test"] }
+  "task": {
+    "argv": [
+      "{node}",
+      "{gates}/hidden-harness.mjs"
+    ]
+  },
+  "regression": {
+    "argv": [
+      "{node}",
+      "--test",
+      "test/*.test.mjs"
+    ]
+  },
+  "static": {
+    "argv": [
+      "{node}",
+      "{gates}/static-check.mjs",
+      "src",
+      "test"
+    ]
+  },
+  "mutation": {
+    "source_suffix": ".mjs",
+    "test_suffix": ".test.mjs",
+    "roots": [
+      "src"
+    ],
+    "test_dirs": [
+      "test"
+    ]
+  }
 }

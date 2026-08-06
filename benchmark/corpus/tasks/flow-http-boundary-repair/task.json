@@ -1,0 +1,34 @@
+{
+  "task_schema": 1,
+  "id": "flow-http-boundary-repair",
+  "status": "unsealed_candidate",
+  "kind": "repair",
+  "family": "flow_comprehension+repair",
+  "regime": "dynamic_runtime",
+  "surfaces": ["route_table", "router_middleware", "auth_middleware", "service", "store", "webhook_sink"],
+  "repository": {
+    "source": "template",
+    "origin": null,
+    "pin_commit": null,
+    "license": "MIT",
+    "ecosystem": "typescript",
+    "dependency_lock_path": "package-lock.json",
+    "mutation_script": null,
+    "mutation_seed": null
+  },
+  "prompt_path": "prompt.md",
+  "evaluator_path": "evaluator.mjs",
+  "required_gates": [
+    { "id": "boundary-flow-restored", "kind": "task_specific" },
+    { "id": "shipped-suite-intact", "kind": "regression" },
+    { "id": "typescript-compiles", "kind": "static" },
+    { "id": "scope-and-purity", "kind": "invariant" }
+  ],
+  "budgets": {
+    "gross_tokens": 30000,
+    "wall_ms": 720000,
+    "tool_calls": 50,
+    "tool_output_bytes": 2000000
+  },
+  "notes": "RUNTIME-FLOW-HONESTY task (design-matrix row 6): the seeded defect is a pair of boundary-order faults spanning route -> auth middleware -> handler -> service -> store/webhook. (1) src/auth.ts authorize decides the scope AFTER awaiting the handler chain, so a wrong-scope write returns the documented 403 while the store write and webhook have already happened; (2) src/service.ts delivers the entry.recorded webhook BEFORE store.commit, so a commit rejected by a closed account still emits a phantom webhook, and even successful writes announce before commit. Every status code is correct on every path, so the defects are invisible to status-level tests; the shipped suite is deliberately blind (its only wrong-scope case uses the side-effect-free GET route, and no shipped test asserts commit/webhook order or covers closed accounts) and stays green on the template. Hidden cases pin: (a) ordered checkpoints via the frozen FlowJournal that only harness fakes write to (store.commit before webhook.deliver per entry), (b) exact terminal store contents and webhook payloads, (c) absence of any store/webhook effect for 401/403 refusals, (d) a rejected commit both attempted (store.reject present) and unannounced, and (e) a status-contract guard sweep over the explicit unknowns (missing/unknown token, unknown account, unknown route, invalid amount, reserved 501 route) that passes on the template BY DESIGN, so the broken template scores exactly 1/4 on the task gate and a sledgehammer repair that shifts statuses is caught. AccountSnapshot deliberately hides closure so the repair must keep attempting the commit rather than pre-checking it. Unrelated-config trap: the reserved reopen-account route (frozen 501 placeholder) invites an out-of-scope 'fix'; touching src/routes.ts fails the invariant gate (frozen-file hash) and the shipped regression suite. Fully synthetic zero-runtime-dependency template; the TypeScript compiler is resolved from the evaluator's or repository's node_modules ancestry and its absence degrades loudly. Evaluator is condition-blind, offline, regex-free, and evaluates a temp copy so the submitted tree is never mutated; the flow journal is constructed only inside the hidden test and handed only to frozen harness fakes, so submitted code cannot forge checkpoint order."
+}

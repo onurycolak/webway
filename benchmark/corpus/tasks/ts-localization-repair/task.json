@@ -5,26 +5,47 @@
   "kind": "change",
   "family": "localization+repair",
   "regime": "cross_module",
-  "surfaces": ["service", "types", "tests"],
+  "surfaces": [
+    "service",
+    "types",
+    "tests"
+  ],
   "repository": {
     "source": "pinned_public",
-    "origin": "https://github.com/honojs/hono",
-    "pin_commit": null,
+    "origin": "https://github.com/typestack/class-validator",
+    "pin_commit": "2e1a5c27dbd65b80e27fe96b49bd6e6641fa3603",
     "license": "MIT",
     "ecosystem": "typescript",
     "dependency_lock_path": "package-lock.json",
     "mutation_script": "mutate.mjs",
     "mutation_seed": "ww-loc-candidate-seed-1"
   },
-  "candidate_note": "CANDIDATE PLACEHOLDERS - nothing about the upstream tree was fetched or asserted tonight. origin, pin_commit, license, dependency_lock_path, and mutation_seed are unverified candidates. The owner's seal act must verify upstream suitability (repository size, LICENSE text, zero-runtime-dependency status or full symlink-free node_modules vendoring, suite runtime under the evaluator timeout), pin a commit, choose the final seed, replace gates/hidden-cases.json with owner-authored boundary cases, and pin the exact argv entries in gates/spec.json.",
+  "candidate_note": "PARTIALLY VERIFIED 2026-08-05: origin/pin_commit point at typestack/class-validator v0.15.1 (lightweight tag, commit 2e1a5c27). Verified on this machine: clone at pin, npm ci from package-lock.json, seeded mutation applies, tree hashed (see benchmark-work/repos/*.fetch.json). STILL SEAL-TIME: replace gates/hidden-cases.json with owner-authored boundary cases, re-verify gate argv against the vendored tree, choose the final seed, re-pin timeouts.",
   "prompt_path": "prompt.md",
   "evaluator_path": "evaluator.mjs",
   "required_gates": [
-    { "id": "task", "kind": "task_specific" },
-    { "id": "regression", "kind": "regression" },
-    { "id": "static", "kind": "static" },
-    { "id": "invariant", "kind": "invariant" }
+    {
+      "id": "task",
+      "kind": "task_specific"
+    },
+    {
+      "id": "regression",
+      "kind": "regression"
+    },
+    {
+      "id": "static",
+      "kind": "static"
+    },
+    {
+      "id": "invariant",
+      "kind": "invariant"
+    }
   ],
-  "budgets": { "gross_tokens": 30000, "wall_ms": 720000, "tool_calls": 50, "tool_output_bytes": 2000000 },
+  "budgets": {
+    "gross_tokens": 30000,
+    "wall_ms": 720000,
+    "tool_calls": 50,
+    "tool_output_bytes": 2000000
+  },
   "notes": "Common-support terrain: localization plus repair across module boundaries. Sealed-layout contract: the evaluator artifact must be staged with this task's gates/ directory as its sibling; at seal time gates/ must contain spec.json, hidden-harness.mjs, owner-authored hidden-cases.json, mutation-record.json (emitted by mutate.mjs when seeding the defect), and baseline-manifest.json (emitted by mutate.mjs --baseline-out AFTER mutation). The invariant gate derives its allowed scope from mutation-record.json, so the repair may only touch the mutated module. Vendored node_modules must be symlink-free: the runner rejects submitted trees containing symlinks, so gate commands must call direct package entry files (for example node_modules/typescript/bin/tsc), never .bin symlinks. Evaluator and all gate children run with zero network. fixture/ is for mutate.mjs --self-test and scaffold-check.mjs only; it is never the task repository."
 }

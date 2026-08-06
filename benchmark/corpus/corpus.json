@@ -5,7 +5,9 @@
     "ts-localization-repair",
     "ts-impact-test-selection",
     "ts-result-union-migration",
+    "ts-warm-index-drift",
     "flow-cron-queue-repair",
+    "flow-http-boundary-repair",
     "dijkstra-negative-control"
   ],
   "product_artifact_ignore": [

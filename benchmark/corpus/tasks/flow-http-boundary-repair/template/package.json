@@ -1,0 +1,12 @@
+{
+  "name": "ledger-gateway",
+  "version": "0.4.2",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Route-table-driven ledger gateway: bearer auth, scoped routes, store commits, outbound webhooks. Zero runtime dependencies; driven entirely through an in-memory transport, store, and webhook harness.",
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && node --test \"dist/test/*.test.js\""
+  }
+}

@@ -37,6 +37,8 @@ const walkFiles = (root) => {
     for (const entry of entries) {
       const abs = path.join(dir, entry.name)
       const relPath = rel === '' ? entry.name : rel + '/' + entry.name
+      // node_modules is derived install state (full of .bin symlinks), never task input: invisible to the walk
+      if (entry.name === 'node_modules' && entry.isDirectory()) continue
       if (entry.isSymbolicLink()) fail('symlink in tree at ' + relPath)
       else if (entry.isDirectory()) visit(abs, relPath)
       else if (entry.isFile()) out.push(relPath)
@@ -209,7 +211,7 @@ const selfTest = () => {
     ok(changedFiles.length === 1 && changedFiles[0] === recordA.file, 'exactly one file changed, at the recorded path')
     ok(sha256(fs.readFileSync(path.join(copyA, recordA.file))) === recordA.file_sha256_after, 'recorded post-mutation file hash matches')
 
-    const suite = (tree) => spawnSync(process.execPath, ['--test', 'test/'], { cwd: tree, timeout: 60000, maxBuffer: 16777216, killSignal: 'SIGKILL' }).status
+    const suite = (tree) => spawnSync(process.execPath, ['--test', 'test/*.test.mjs'], { cwd: tree, timeout: 60000, maxBuffer: 16777216, killSignal: 'SIGKILL' }).status
     ok(suite(pristine) === 0, 'fixture suite passes on the pristine tree')
     ok(suite(copyA) !== 0, 'fixture suite fails on the mutated tree (mutation is detectable)')
 

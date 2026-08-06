@@ -7,6 +7,6 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "tsc -p tsconfig.json --outDir build",
-    "test": "tsc -p tsconfig.json --outDir build && node --test build/tests"
+    "test": "tsc -p tsconfig.json --outDir build && node --test-reporter=tap --test \"build/tests/*.test.js\""
   }
 }

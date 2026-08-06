@@ -39,6 +39,8 @@ const walkFiles = (root) => {
     for (const entry of entries) {
       const abs = path.join(dir, entry.name)
       const relPath = rel === '' ? entry.name : rel + '/' + entry.name
+      // node_modules is derived install state (full of .bin symlinks), never task input: invisible to the walk
+      if (entry.name === 'node_modules' && entry.isDirectory()) continue
       if (entry.isSymbolicLink()) fail('symlink in tree at ' + relPath)
       else if (entry.isDirectory()) visit(abs, relPath)
       else if (entry.isFile()) out.push(relPath)
@@ -132,40 +134,63 @@ const selectMutants = (tree, seed, mutation) => {
   }
   const ranked = [...bestPerFile.values()].sort((a, b) => (a.score < b.score ? -1 : a.score > b.score ? 1 : 0))
   if (ranked.length < mutation.mutant_count) fail('only ' + ranked.length + ' mutable files found, need ' + mutation.mutant_count)
-  const chosen = ranked.slice(0, mutation.mutant_count).map((entry) => entry.site)
-  chosen.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0))
-  return chosen.map((site, index) => ({ id: 'change-' + String(index + 1).padStart(2, '0'), ...site }))
+  // Ranked CANDIDATES, not the final set: buildMatrix keeps the first mutant_count that some test
+  // kills. A flip on an executed-but-unasserted line is useless for set-cover truth, so selection
+  // must be kill-aware; determinism holds (same seed -> same ranked walk -> same kept set).
+  return ranked.map((entry) => entry.site)
 }
 
+// Returns 'pass' | 'fail' | 'timeout'. A timeout is NOT fatal here: on the pristine tree the
+// caller hard-fails, but for a mutant it is a kill by mutation-testing convention (a flipped
+// loop bound that hangs the test observably changed behavior).
 const runTest = (tree, mutation, testFile) => {
   const argv = mutation.test_command_template.map((value) => {
     if (value === '{node}') return process.execPath
     return value.split('{test_file}').join(testFile)
   })
   const result = spawnSync(argv[0], argv.slice(1), { cwd: tree, timeout: mutation.test_timeout_ms, maxBuffer: 16777216, killSignal: 'SIGKILL' })
-  if (result.error) fail('test run did not complete (' + testFile + '): ' + String(result.error.code || result.error.message))
-  return result.status === 0
+  if (result.error || result.signal === 'SIGKILL') {
+    const code = result.error ? String(result.error.code || result.error.message) : 'SIGKILL'
+    if (code === 'ETIMEDOUT' || result.signal === 'SIGKILL') return 'timeout'
+    fail('test run did not complete (' + testFile + '): ' + code)
+  }
+  return result.status === 0 ? 'pass' : 'fail'
 }
 
-const buildMatrix = (tree, seed, mutation, mutants) => {
+const buildMatrix = (tree, seed, mutation, candidates) => {
   const tests = listTestFiles(tree, mutation)
   if (tests.length === 0) fail('no test files under ' + JSON.stringify(mutation.test_dirs))
   for (const testFile of tests) {
-    if (!runTest(tree, mutation, testFile)) fail('suite must pass on the pristine tree, failed: ' + testFile)
+    if (runTest(tree, mutation, testFile) !== 'pass') fail('suite must pass on the pristine tree, failed: ' + testFile)
   }
-  const kills = {}
-  for (const testFile of tests) kills[testFile] = []
-  for (const mutant of mutants) {
-    const pristineHash = sha256(fs.readFileSync(path.join(tree, mutant.file)))
-    applyLineChange(tree, mutant.file, mutant.line_number, mutant.line_before, mutant.line_after)
+  const kept = []
+  for (const site of candidates) {
+    if (kept.length === mutation.mutant_count) break
+    const pristineHash = sha256(fs.readFileSync(path.join(tree, site.file)))
+    applyLineChange(tree, site.file, site.line_number, site.line_before, site.line_after)
+    // A timeout abandons the whole row: a hanging mutant is technically killed, but completing its
+    // row would stall every remaining cell at the timeout ceiling. Discard and move on.
+    let timedOut = false
+    const killedBy = []
     for (const testFile of tests) {
-      if (!runTest(tree, mutation, testFile)) kills[testFile].push(mutant.id)
+      const outcome = runTest(tree, mutation, testFile)
+      if (outcome === 'timeout') { timedOut = true; break }
+      if (outcome !== 'pass') killedBy.push(testFile)
     }
-    applyLineChange(tree, mutant.file, mutant.line_number, mutant.line_after, mutant.line_before)
-    if (sha256(fs.readFileSync(path.join(tree, mutant.file))) !== pristineHash) fail('revert failed for ' + mutant.file)
+    applyLineChange(tree, site.file, site.line_number, site.line_after, site.line_before)
+    if (sha256(fs.readFileSync(path.join(tree, site.file))) !== pristineHash) fail('revert failed for ' + site.file)
+    if (timedOut) process.stderr.write('mutate: skipping hanging candidate ' + site.file + ':' + site.line_number + ' (test run timed out)\n')
+    else if (killedBy.length > 0) kept.push({ site, killedBy })
+    else process.stderr.write('mutate: skipping unkilled candidate ' + site.file + ':' + site.line_number + ' (no test detects it)\n')
   }
-  for (const mutant of mutants) {
-    if (!tests.some((testFile) => kills[testFile].includes(mutant.id))) fail('mutant ' + mutant.id + ' is not killed by any test - reseed or adjust the corpus at seal time')
+  if (kept.length < mutation.mutant_count) {
+    fail('only ' + kept.length + ' killed mutants found across ' + candidates.length + ' candidates, need ' + mutation.mutant_count)
+  }
+  kept.sort((a, b) => (a.site.file < b.site.file ? -1 : a.site.file > b.site.file ? 1 : 0))
+  const mutants = kept.map((entry, index) => ({ id: 'change-' + String(index + 1).padStart(2, '0'), ...entry.site }))
+  const kills = {}
+  for (const testFile of tests) {
+    kills[testFile] = mutants.filter((mutant, index) => kept[index].killedBy.includes(testFile)).map((mutant) => mutant.id)
   }
   return {
     matrix_schema: 1,
@@ -223,9 +248,11 @@ const optimalCoverSize = (testMasks, fullMask) => {
 
 const prepare = (tree, seed, spec, flags) => {
   const mutation = spec.mutation
-  const mutants = selectMutants(tree, seed, mutation)
-  writeChanges(tree, mutation, mutants)
-  const matrix = buildMatrix(tree, seed, mutation, mutants)
+  const candidates = selectMutants(tree, seed, mutation)
+  // The matrix decides the final mutant set (kill-aware), so changes/ is written after it —
+  // the matrix also runs on a tree that is byte-identical to pristine.
+  const matrix = buildMatrix(tree, seed, mutation, candidates)
+  writeChanges(tree, mutation, matrix.mutants)
   if (flags['--matrix-out']) fs.writeFileSync(flags['--matrix-out'], canonicalJson(matrix) + '\n')
   if (flags['--baseline-out']) writeBaseline(tree, flags['--baseline-out'])
   const record = { record_schema: 1, task_id: 'ts-impact-test-selection', seed, mutants: matrix.mutants }
@@ -309,7 +336,7 @@ const selfTest = () => {
       ok(lines[mutant.line_number - 1] === mutant.line_before, 'recorded before_line matches the prepared tree for ' + mutant.id)
     }
 
-    const suite = spawnSync(process.execPath, ['--test', 'test/'], { cwd: copyA, timeout: 60000, maxBuffer: 16777216, killSignal: 'SIGKILL' })
+    const suite = spawnSync(process.execPath, ['--test', 'test/*.test.mjs'], { cwd: copyA, timeout: 60000, maxBuffer: 16777216, killSignal: 'SIGKILL' })
     ok(suite.status === 0, 'fixture suite passes on the prepared tree (changes/ present, nothing applied)')
 
     const mutantIds = matrix.mutants.map((mutant) => mutant.id)

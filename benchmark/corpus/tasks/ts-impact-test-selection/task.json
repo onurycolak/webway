@@ -5,26 +5,46 @@
   "kind": "analysis",
   "family": "impact+test_selection",
   "regime": "cross_module",
-  "surfaces": ["service", "tests"],
+  "surfaces": [
+    "service",
+    "tests"
+  ],
   "repository": {
     "source": "pinned_public",
-    "origin": "https://github.com/honojs/hono",
-    "pin_commit": null,
+    "origin": "https://github.com/graphql/graphql-js",
+    "pin_commit": "71606d736c79b77588a15b32b9c9497e397adae0",
     "license": "MIT",
     "ecosystem": "typescript",
     "dependency_lock_path": "package-lock.json",
     "mutation_script": "mutate.mjs",
     "mutation_seed": "ww-impact-candidate-seed-1"
   },
-  "candidate_note": "CANDIDATE PLACEHOLDERS - nothing about the upstream tree was fetched or asserted tonight. origin, pin_commit, license, dependency_lock_path, and mutation_seed are unverified candidates. The owner's seal act must verify upstream suitability (repository size, LICENSE text, zero-runtime-dependency status or full symlink-free node_modules vendoring, per-test-file suite runtime), pin a commit, choose the final seed, pin exact vendored runner entries in gates/spec.json, and run the RESOURCE-heavy kill-matrix generation.",
+  "candidate_note": "PARTIALLY VERIFIED 2026-08-05: origin/pin_commit point at graphql/graphql-js v17.0.2 (peeled commit 71606d73). Verified on this machine: clone at pin, npm ci, pristine suite passes via node --test, kill-aware mutant selection yields 6 killed mutants, tree hashed. STILL SEAL-TIME: confirm final seed, re-pin timeouts, regenerate the sealed kill matrix via --matrix-out.",
   "prompt_path": "prompt.md",
   "evaluator_path": "evaluator.mjs",
   "required_gates": [
-    { "id": "task", "kind": "task_specific" },
-    { "id": "regression", "kind": "regression" },
-    { "id": "static", "kind": "static" },
-    { "id": "invariant", "kind": "invariant" }
+    {
+      "id": "task",
+      "kind": "task_specific"
+    },
+    {
+      "id": "regression",
+      "kind": "regression"
+    },
+    {
+      "id": "static",
+      "kind": "static"
+    },
+    {
+      "id": "invariant",
+      "kind": "invariant"
+    }
   ],
-  "budgets": { "gross_tokens": 30000, "wall_ms": 720000, "tool_calls": 50, "tool_output_bytes": 2000000 },
+  "budgets": {
+    "gross_tokens": 30000,
+    "wall_ms": 720000,
+    "tool_calls": 50,
+    "tool_output_bytes": 2000000
+  },
   "notes": "Impact analysis + test selection, cross-module; over-selection loses by construction (task gate requires exact set-cover minimality against the sealed kill matrix, so selecting everything fails). RESOURCE-HEAVY SEAL STEP: kill-matrix generation runs every discovered test file against every seeded mutant (tests x mutants full single-file suite executions via mutate.mjs --matrix-out) - classical ground truth, never product-derived; budget owner machine time accordingly. The evaluator recomputes the exact optimum from the sealed matrix at evaluation time (breadth-first set cover over at most max_mutants mutants), so there is no separate ground-truth file to drift. Sealed-layout contract: the evaluator artifact must be staged with this task's gates/ directory as its sibling; at seal time gates/ must contain spec.json, kill-matrix.json (mutate.mjs --matrix-out), and baseline-manifest.json (mutate.mjs --baseline-out, taken AFTER changes/ is written so the only allowed delta is selection.json). Vendored node_modules must be symlink-free: the runner rejects submitted trees containing symlinks, so gate commands must call direct package entry files, never .bin symlinks. Evaluator and all gate children run with zero network. fixture/ is for mutate.mjs --self-test and scaffold-check.mjs only; it is never the task repository."
 }
